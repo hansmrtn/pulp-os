@@ -341,7 +341,11 @@ impl EpubState {
 }
 
 impl ReaderApp {
-    pub(super) fn epub_init_opf(&mut self, k: &mut KernelHandle<'_>) -> crate::error::Result<()> {
+    pub(super) fn epub_init_opf(
+        &mut self,
+        shared: &mut crate::state::AppServices,
+        k: &mut KernelHandle<'_>,
+    ) -> crate::error::Result<()> {
         let name = self.name_copy();
 
         let mut opf_path_buf = [0u8; epub::OPF_PATH_CAP];
@@ -403,7 +407,11 @@ impl ReaderApp {
             self.title[..n].copy_from_slice(&self.epub.meta.title[..n]);
             self.title_len = n as u8;
 
-            if let Err(e) = k.save_title(name.as_str(), self.epub.meta.title_str()) {
+            if let Err(e) = shared.library.record_title_by_name(
+                k,
+                name.as_str().as_bytes(),
+                self.epub.meta.title_str().as_bytes(),
+            ) {
                 log::warn!("epub: failed to save title mapping: {}", e);
             }
         }

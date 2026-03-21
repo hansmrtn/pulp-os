@@ -17,6 +17,7 @@ use crate::error::{Error, ErrorKind};
 use crate::fonts;
 use crate::kernel::KernelHandle;
 use crate::kernel::QuickAction;
+use crate::state::AppServices;
 use crate::ui::{
     Alignment, BitmapDynLabel, BitmapLabel, CONTENT_TOP, FULL_CONTENT_W, HEADER_W, LARGE_MARGIN,
     Region, SECTION_GAP, TITLE_Y_OFFSET,
@@ -169,6 +170,8 @@ impl FilesApp {
         self.needs_load = false;
         self.error = Some(e);
         self.count = 0;
+        self.total = 0;
+        self.qa_count = 0;
     }
 
     fn row_region(&self, index: usize) -> Region {
@@ -271,11 +274,17 @@ impl FilesApp {
 }
 
 impl App<AppId> for FilesApp {
-    fn on_enter(&mut self, ctx: &mut AppContext, _k: &mut KernelHandle<'_>) {
+    fn on_enter(
+        &mut self,
+        ctx: &mut AppContext,
+        shared: &mut AppServices,
+        _k: &mut KernelHandle<'_>,
+    ) {
         self.scroll = 0;
         self.selected = 0;
         self.needs_load = true;
         self.stale_cache = true;
+        shared.library.invalidate();
         self.error = None;
         self.title_scan_idx = 0;
         self.title_scanning = true;
@@ -287,14 +296,19 @@ impl App<AppId> for FilesApp {
         ));
     }
 
-    fn on_exit(&mut self) {
+    fn on_exit(&mut self, _shared: &mut AppServices) {
         self.count = 0;
         self.title_scanning = false;
     }
 
-    fn on_suspend(&mut self) {}
+    fn on_suspend(&mut self, _shared: &mut AppServices) {}
 
-    fn on_resume(&mut self, ctx: &mut AppContext, _k: &mut KernelHandle<'_>) {
+    fn on_resume(
+        &mut self,
+        ctx: &mut AppContext,
+        _shared: &mut AppServices,
+        _k: &mut KernelHandle<'_>,
+    ) {
         ctx.mark_dirty(Region::new(
             0,
             CONTENT_TOP,
@@ -303,7 +317,12 @@ impl App<AppId> for FilesApp {
         ));
     }
 
-    async fn background(&mut self, ctx: &mut AppContext, k: &mut KernelHandle<'_>) {
+    async fn background(
+        &mut self,
+        ctx: &mut AppContext,
+        shared: &mut AppServices,
+        k: &mut KernelHandle<'_>,
+    ) {
         if self.pending_delete_file {
             self.pending_delete_file = false;
             if let Some(entry) = self.selected_entry() {
@@ -314,13 +333,11 @@ impl App<AppId> for FilesApp {
                     let name = core::str::from_utf8(&nb[..nl]).unwrap_or("");
                     log::info!("files: deleting {}", name);
 
-                    // also remove bookmark
-                    k.bookmark_cache_mut().remove(&nb[..nl]);
-
                     match k.delete_file(name) {
                         Ok(()) => {
                             log::info!("files: deleted {}", name);
-                            k.invalidate_dir_cache();
+                            shared.bookmarks.remove(&nb[..nl]);
+                            shared.library.invalidate();
                             self.needs_load = true;
                             self.stale_cache = true;
                             self.title_scan_idx = 0;
@@ -360,12 +377,15 @@ impl App<AppId> for FilesApp {
 
         if self.needs_load {
             if self.stale_cache {
-                k.invalidate_dir_cache();
+                shared.library.invalidate();
                 self.stale_cache = false;
             }
 
             let mut buf = [DirEntry::EMPTY; MAX_PAGE_SIZE];
-            match k.dir_page(self.scroll, &mut buf[..self.page_size]) {
+            match shared
+                .library
+                .page(k, self.scroll, &mut buf[..self.page_size])
+            {
                 Ok(page) => {
                     self.load_page(&buf[..page.count], page.total);
                 }
@@ -387,7 +407,7 @@ impl App<AppId> for FilesApp {
         }
 
         if self.title_scanning {
-            if let Some(dirty) = scan_one_epub_title(k, self.title_scan_idx) {
+            if let Some(dirty) = scan_one_epub_title(shared, k, self.title_scan_idx) {
                 self.title_scan_idx = dirty.next_idx;
                 if dirty.resolved {
                     self.needs_load = true;
@@ -400,7 +420,12 @@ impl App<AppId> for FilesApp {
         }
     }
 
-    fn on_event(&mut self, event: ActionEvent, ctx: &mut AppContext) -> Transition {
+    fn on_event(
+        &mut self,
+        event: ActionEvent,
+        ctx: &mut AppContext,
+        _shared: &mut AppServices,
+    ) -> Transition {
         match event {
             ActionEvent::Press(Action::Back) => Transition::Pop,
             ActionEvent::LongPress(Action::Back) => Transition::Home,
@@ -518,7 +543,7 @@ impl App<AppId> for FilesApp {
         &self.qa_buf[..self.qa_count]
     }
 
-    fn on_quick_trigger(&mut self, id: u8, _ctx: &mut AppContext) {
+    fn on_quick_trigger(&mut self, id: u8, _ctx: &mut AppContext, _shared: &mut AppServices) {
         match id {
             QA_DELETE_FILE => {
                 self.pending_delete_file = true;
@@ -536,8 +561,12 @@ struct TitleScanResult {
     resolved: bool,
 }
 
-fn scan_one_epub_title(k: &mut KernelHandle<'_>, from: usize) -> Option<TitleScanResult> {
-    let (idx, name_buf, name_len) = k.dir_cache_mut().next_untitled_epub(from)?;
+fn scan_one_epub_title(
+    shared: &mut AppServices,
+    k: &mut KernelHandle<'_>,
+    from: usize,
+) -> Option<TitleScanResult> {
+    let (idx, name_buf, name_len) = shared.library.next_untitled_epub(from)?;
     let name = core::str::from_utf8(&name_buf[..name_len as usize]).unwrap_or("");
     let next_idx = idx + 1;
 
@@ -629,8 +658,7 @@ fn scan_one_epub_title(k: &mut KernelHandle<'_>, from: usize) -> Option<TitleSca
         }
 
         log::info!("titles: {} -> \"{}\"", name, title);
-        let _ = k.save_title(name, title);
-        k.dir_cache_mut().set_entry_title(idx, title.as_bytes());
+        let _ = shared.library.record_title(k, idx, title.as_bytes());
 
         Ok(())
     })();

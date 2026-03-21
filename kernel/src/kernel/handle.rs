@@ -2,15 +2,9 @@
 //
 // every storage method calls a single storage::* function and returns
 // the unified Error result; apps call these directly
-//
-// app-specific logic (bookmarks, title scan, etc) accesses the
-// underlying caches directly via bookmark_cache() / dir_cache_mut()
-// rather than through dedicated handle methods
 
-use crate::drivers::storage::{self, DirEntry, DirPage};
+use crate::drivers::storage::{self, DirEntry};
 use crate::error::{Error, Result};
-use crate::kernel::bookmarks::BookmarkCache;
-use crate::kernel::dir_cache::DirCache;
 use crate::kernel::wake::uptime_secs;
 
 // synchronous API surface for apps
@@ -81,11 +75,6 @@ impl<'k> KernelHandle<'k> {
     }
 
     #[inline]
-    pub fn save_title(&mut self, filename: &str, title: &str) -> Result<()> {
-        storage::save_title(&self.kernel.sd, filename, title)
-    }
-
-    #[inline]
     pub fn read_app_data_start(&mut self, name: &str, buf: &mut [u8]) -> Result<(u32, usize)> {
         storage::read_file_start_in_dir(&self.kernel.sd, storage::PULP_DIR, name, buf)
     }
@@ -93,6 +82,26 @@ impl<'k> KernelHandle<'k> {
     #[inline]
     pub fn write_app_data(&mut self, name: &str, data: &[u8]) -> Result<()> {
         storage::write_file_in_dir(&self.kernel.sd, storage::PULP_DIR, name, data)
+    }
+
+    #[inline]
+    pub fn append_app_data(&mut self, name: &str, data: &[u8]) -> Result<()> {
+        storage::append_file_in_dir(&self.kernel.sd, storage::PULP_DIR, name, data)
+    }
+
+    #[inline]
+    pub fn app_data_size(&mut self, name: &str) -> Result<u32> {
+        storage::file_size_in_pulp(&self.kernel.sd, name)
+    }
+
+    #[inline]
+    pub fn read_app_data_chunk(
+        &mut self,
+        name: &str,
+        offset: u32,
+        buf: &mut [u8],
+    ) -> Result<usize> {
+        storage::read_chunk_in_pulp(&self.kernel.sd, name, offset, buf)
     }
 
     #[inline]
@@ -169,14 +178,9 @@ impl<'k> KernelHandle<'k> {
         storage::delete_file(&self.kernel.sd, name)
     }
 
-    pub fn dir_page(&mut self, offset: usize, buf: &mut [DirEntry]) -> Result<DirPage> {
-        let k = &mut *self.kernel;
-        k.dir_cache.ensure_loaded(&k.sd)?;
-        Ok(k.dir_cache.page(offset, buf))
-    }
-
-    pub fn invalidate_dir_cache(&mut self) {
-        self.kernel.dir_cache.invalidate();
+    #[inline]
+    pub fn list_root_files(&mut self, buf: &mut [DirEntry]) -> Result<usize> {
+        storage::list_root_files(&self.kernel.sd, buf)
     }
 
     // system info (sync, no I/O)
@@ -194,27 +198,5 @@ impl<'k> KernelHandle<'k> {
     #[inline]
     pub fn sd_ok(&self) -> bool {
         self.kernel.sd_ok
-    }
-
-    pub fn ensure_dir_cache_loaded(&mut self) -> Result<()> {
-        let k = &mut *self.kernel;
-        k.dir_cache.ensure_loaded(&k.sd)
-    }
-
-    // direct cache accessors
-
-    #[inline]
-    pub fn bookmark_cache(&self) -> &BookmarkCache {
-        &*self.kernel.bm_cache
-    }
-
-    #[inline]
-    pub fn bookmark_cache_mut(&mut self) -> &mut BookmarkCache {
-        &mut *self.kernel.bm_cache
-    }
-
-    #[inline]
-    pub fn dir_cache_mut(&mut self) -> &mut DirCache {
-        &mut *self.kernel.dir_cache
     }
 }

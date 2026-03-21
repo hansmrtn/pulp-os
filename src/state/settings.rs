@@ -1,53 +1,27 @@
-// system configuration: key=value text in _PULP/SETTINGS.TXT
-//
-// SystemSettings and WifiConfig are kernel-owned configuration;
-// the SettingsApp in apps/ provides the UI for editing them
-
 pub const SETTINGS_FILE: &str = "SETTINGS.TXT";
 
-// default sleep timeout in minutes
 pub const DEFAULT_SLEEP_TIMEOUT: u16 = 10;
-
-// maximum sleep timeout in minutes
 pub const MAX_SLEEP_TIMEOUT: u16 = 120;
-
-// increment step for sleep timeout adjustment
 pub const SLEEP_TIMEOUT_STEP: u16 = 5;
 
-// default ghost clear interval
 pub const DEFAULT_GHOST_CLEAR: u8 = 10;
-
-// minimum ghost clear interval
 pub const MIN_GHOST_CLEAR: u8 = 5;
-
-// maximum ghost clear interval
 pub const MAX_GHOST_CLEAR: u8 = 100;
-
-// increment step for ghost clear adjustment
 pub const GHOST_CLEAR_STEP: u8 = 5;
 
-// default font size index (0=XSmall, 1=Small, 2=Medium, 3=Large, 4=XLarge)
 pub const DEFAULT_FONT_SIZE_IDX: u8 = 2;
-
-// reading themes: named presets for margins, spacing, and overall feel.
-// each theme bundles margin_h, margin_v, line_spacing_pct into one
-// user-friendly selection instead of exposing raw pixel values.
-//
-// theme index is stored as a single u8 in SETTINGS.TXT:
-//   0 = Compact   – narrow margins, tight spacing, max content
-//   1 = Default   – balanced for most books
-//   2 = Relaxed   – wider margins, looser spacing, easier on the eyes
-//   3 = Spacious  – large margins, generous spacing, paperback feel
 
 pub const NUM_READING_THEMES: u8 = 4;
 pub const DEFAULT_READING_THEME: u8 = 1;
 
+use crate::kernel::KernelHandle;
+
 #[derive(Clone, Copy)]
 pub struct ReadingTheme {
     pub name: &'static str,
-    pub margin_h: u16,         // horizontal margin in pixels
-    pub margin_v: u16,         // vertical margin (top offset) in pixels
-    pub line_spacing_pct: u16, // line spacing as percentage (100 = font native)
+    pub margin_h: u16,
+    pub margin_v: u16,
+    pub line_spacing_pct: u16,
 }
 
 pub const READING_THEMES: [ReadingTheme; NUM_READING_THEMES as usize] = [
@@ -77,7 +51,6 @@ pub const READING_THEMES: [ReadingTheme; NUM_READING_THEMES as usize] = [
     },
 ];
 
-// look up the active reading theme by index; falls back to Default
 pub fn reading_theme(idx: u8) -> &'static ReadingTheme {
     let i = (idx as usize).min(READING_THEMES.len() - 1);
     &READING_THEMES[i]
@@ -85,19 +58,12 @@ pub fn reading_theme(idx: u8) -> &'static ReadingTheme {
 
 #[derive(Clone, Copy)]
 pub struct SystemSettings {
-    // power settings
-    pub sleep_timeout: u16,    // minutes idle before sleep; 0 = never
-    pub ghost_clear_every: u8, // partial refreshes before forced full GC
-
-    // font settings
-    pub book_font_size_idx: u8, // 0 = XSmall, 1 = Small, 2 = Medium, 3 = Large, 4 = XLarge
-    pub ui_font_size_idx: u8,   // 0 = XSmall, 1 = Small, 2 = Medium, 3 = Large, 4 = XLarge
-
-    // reading settings
-    pub reading_theme: u8, // index into READING_THEMES
-
-    // control settings
-    pub swap_buttons: bool, // swap Back/Select with Left/Right physical buttons
+    pub sleep_timeout: u16,
+    pub ghost_clear_every: u8,
+    pub book_font_size_idx: u8,
+    pub ui_font_size_idx: u8,
+    pub reading_theme: u8,
+    pub swap_buttons: bool,
 }
 
 impl Default for SystemSettings {
@@ -132,13 +98,13 @@ impl SystemSettings {
         self.reading_theme = self.reading_theme.min(NUM_READING_THEMES - 1);
     }
 
-    // reasonable default - override via sanitize_with_max_font
     const DEFAULT_MAX_FONT_IDX: u8 = 4;
 }
 
 pub const WIFI_SSID_CAP: usize = 32;
 pub const WIFI_PASS_CAP: usize = 63;
 
+#[derive(Clone, Copy)]
 pub struct WifiConfig {
     ssid: [u8; WIFI_SSID_CAP],
     ssid_len: u8,
@@ -178,6 +144,83 @@ impl WifiConfig {
         let n = val.len().min(WIFI_PASS_CAP);
         self.pass[..n].copy_from_slice(&val[..n]);
         self.pass_len = n as u8;
+    }
+}
+
+pub struct SettingsStore {
+    settings: SystemSettings,
+    wifi: WifiConfig,
+    dirty: bool,
+}
+
+impl Default for SettingsStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SettingsStore {
+    pub const fn new() -> Self {
+        Self {
+            settings: SystemSettings::defaults(),
+            wifi: WifiConfig::empty(),
+            dirty: false,
+        }
+    }
+
+    pub fn load(&mut self, k: &mut KernelHandle<'_>) {
+        let mut buf = [0u8; 512];
+
+        self.settings = SystemSettings::defaults();
+        self.wifi = WifiConfig::empty();
+
+        match k.read_app_data_start(SETTINGS_FILE, &mut buf) {
+            Ok((_size, n)) if n > 0 => {
+                parse_settings_txt(&buf[..n], &mut self.settings, &mut self.wifi);
+                self.settings.sanitize();
+                log::info!("settings: loaded from {}", SETTINGS_FILE);
+            }
+            _ => {
+                log::info!("settings: no file found, using defaults");
+            }
+        }
+        self.dirty = false;
+    }
+
+    pub fn save_if_dirty(&mut self, k: &mut KernelHandle<'_>) -> bool {
+        if !self.dirty {
+            return true;
+        }
+
+        let mut buf = [0u8; 512];
+        let len = write_settings_txt(&self.settings, &self.wifi, &mut buf);
+        match k.write_app_data(SETTINGS_FILE, &buf[..len]) {
+            Ok(_) => {
+                self.dirty = false;
+                log::info!("settings: saved to {}", SETTINGS_FILE);
+                true
+            }
+            Err(e) => {
+                log::error!("settings: save failed: {}", e);
+                false
+            }
+        }
+    }
+
+    pub fn system_settings(&self) -> &SystemSettings {
+        &self.settings
+    }
+
+    pub fn system_settings_mut(&mut self) -> &mut SystemSettings {
+        &mut self.settings
+    }
+
+    pub fn wifi_config(&self) -> &WifiConfig {
+        &self.wifi
+    }
+
+    pub fn mark_dirty(&mut self) {
+        self.dirty = true;
     }
 }
 

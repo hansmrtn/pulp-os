@@ -3,8 +3,6 @@
 #![no_std]
 #![no_main]
 
-extern crate alloc;
-
 use esp_backtrace as _;
 use esp_hal::clock::CpuClock;
 use esp_hal::delay::Delay;
@@ -27,12 +25,10 @@ use pulp_os::drivers::input::InputDriver;
 use pulp_os::drivers::sdcard::SdStorage;
 use pulp_os::drivers::storage;
 use pulp_os::drivers::strip::StripBuffer;
-use pulp_os::kernel::BookmarkCache;
-use pulp_os::kernel::BootConsole;
 use pulp_os::kernel::Kernel;
-use pulp_os::kernel::dir_cache::DirCache;
 use pulp_os::kernel::tasks;
 use pulp_os::kernel::work_queue;
+use pulp_os::state::AppServices;
 use pulp_os::ui::paint_stack;
 use static_cell::{ConstStaticCell, StaticCell};
 
@@ -45,10 +41,7 @@ static READER: ConstStaticCell<ReaderApp> = ConstStaticCell::new(ReaderApp::new(
 static LAUNCHER: ConstStaticCell<Launcher> = ConstStaticCell::new(Launcher::new());
 static QUICK_MENU: ConstStaticCell<QuickMenu> = ConstStaticCell::new(QuickMenu::new());
 static BUMPS: ConstStaticCell<ButtonFeedback> = ConstStaticCell::new(ButtonFeedback::new());
-static DIR_CACHE: ConstStaticCell<DirCache> = ConstStaticCell::new(DirCache::new());
-static BM_CACHE: ConstStaticCell<BookmarkCache> = ConstStaticCell::new(BookmarkCache::new());
-// BootConsole is heap-allocated during boot and dropped after display,
-// reclaiming ~3 KB that would otherwise sit unused in .bss forever.
+static SERVICES: ConstStaticCell<AppServices> = ConstStaticCell::new(AppServices::new());
 
 static HOME: StaticCell<HomeApp> = StaticCell::new();
 static FILES: StaticCell<FilesApp> = StaticCell::new();
@@ -64,11 +57,6 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
     esp_alloc::heap_allocator!(size: 110_592);
     // reclaim ~64 KB from 2nd-stage bootloader; net heap ~172 KB
     esp_alloc::heap_allocator!(#[ram(reclaimed)] size: 64_000);
-
-    let mut console = alloc::boxed::Box::new(BootConsole::new());
-    console.push("pulp-os 0.1.0");
-    console.push("esp32c3 rv32imc 160mhz");
-    console.push("heap: 172K (108K + 64K reclaimed)");
 
     info!("booting...");
 
@@ -87,32 +75,21 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
     // (SPI2, DMA, display + SD GPIOs). each peripheral is used in
     // exactly one place, see the ownership table in board/mod.rs.
     let board = Board::init(peripherals);
-    console.push("spi: dma ch0, 4096B tx+rx");
 
     let mut epd = board.display.epd;
     let mut delay = Delay::new();
     epd.init(&mut delay);
-    console.push("epd: ssd1677 800x480 init");
 
     speed_up_spi();
-    console.push("spi: 400kHz -> 20MHz");
 
     let sd = match board.storage.sd_card {
-        Some(card) => {
-            console.push("sd: card detected");
-            SdStorage::mount(card).await
-        }
-        None => {
-            console.push("sd: not found");
-            SdStorage::empty()
-        }
+        Some(card) => SdStorage::mount(card).await,
+        None => SdStorage::empty(),
     };
 
     let sd_ok = sd.probe_ok();
     if sd_ok {
-        console.push("sd: fat32 mounted");
         if let Err(e) = storage::ensure_pulp_dir_async(&sd).await {
-            console.push("sd: pulp dir failed");
             log::warn!("ensure_pulp_dir: {:?}", e);
         }
     }
@@ -120,19 +97,11 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
     let mut input = InputDriver::new(board.input);
     let battery_mv = battery::adc_to_battery_mv(input.read_battery_mv());
 
-    let mut kernel = Kernel::new(
-        sd,
-        epd,
-        STRIP.take(),
-        DIR_CACHE.take(),
-        BM_CACHE.take(),
-        delay,
-        sd_ok,
-        battery_mv,
-    );
+    let mut kernel = Kernel::new(sd, epd, STRIP.take(), delay, sd_ok, battery_mv);
 
     let mut app_mgr = AppManager::new(
         LAUNCHER.take(),
+        SERVICES.take(),
         HOME.init(HomeApp::new()),
         FILES.init(FilesApp::new()),
         READER.take(),
@@ -141,10 +110,6 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
         BUMPS.take(),
         ButtonMapper::new(),
     );
-
-    console.push("kernel: constructed");
-    kernel.show_boot_console(&console).await;
-    drop(console); // reclaim ~3 KB of heap
 
     kernel.boot(&mut app_mgr).await;
 

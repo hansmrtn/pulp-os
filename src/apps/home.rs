@@ -2,13 +2,18 @@
 
 use core::fmt::Write as _;
 
+use embedded_graphics::pixelcolor::BinaryColor;
+use embedded_graphics::prelude::*;
+use embedded_graphics::primitives::PrimitiveStyle;
+
 use crate::apps::{App, AppContext, AppId, RECENT_FILE, Transition};
 use crate::board::action::{Action, ActionEvent};
 use crate::board::{SCREEN_H, SCREEN_W};
 use crate::drivers::strip::StripBuffer;
 use crate::fonts;
 use crate::kernel::KernelHandle;
-use crate::kernel::bookmarks::{self, BmListEntry};
+use crate::state::AppServices;
+use crate::state::bookmarks::{self, BmListEntry};
 use crate::ui::{
     Alignment, BitmapDynLabel, BitmapLabel, CONTENT_TOP, FULL_CONTENT_W, HEADER_W, LARGE_MARGIN,
     Region, SECTION_GAP, TITLE_Y_OFFSET,
@@ -272,49 +277,51 @@ impl HomeApp {
 }
 
 impl App<AppId> for HomeApp {
-    fn on_enter(&mut self, ctx: &mut AppContext, _k: &mut KernelHandle<'_>) {
+    fn on_enter(
+        &mut self,
+        ctx: &mut AppContext,
+        _shared: &mut AppServices,
+        _k: &mut KernelHandle<'_>,
+    ) {
         ctx.clear_message();
         self.state = HomeState::Menu;
         self.selected = 0;
         ctx.mark_dirty(CONTENT_REGION);
     }
 
-    fn on_resume(&mut self, ctx: &mut AppContext, _k: &mut KernelHandle<'_>) {
+    fn on_resume(
+        &mut self,
+        ctx: &mut AppContext,
+        _shared: &mut AppServices,
+        _k: &mut KernelHandle<'_>,
+    ) {
         self.state = HomeState::Menu;
         self.selected = 0;
         self.needs_load_recent = true;
         ctx.mark_dirty(CONTENT_REGION);
     }
 
-    async fn background(&mut self, ctx: &mut AppContext, k: &mut KernelHandle<'_>) {
+    async fn background(
+        &mut self,
+        ctx: &mut AppContext,
+        shared: &mut AppServices,
+        k: &mut KernelHandle<'_>,
+    ) {
         if self.needs_load_recent {
             let old_count = self.item_count;
-            let mut buf = [0u8; 32];
-            match k.read_app_data_start(RECENT_FILE, &mut buf) {
-                Ok((_, n)) if n > 0 => {
-                    let n = n.min(32);
-                    self.recent_book[..n].copy_from_slice(&buf[..n]);
-                    self.recent_book_len = n;
-                }
-                _ => {
-                    self.recent_book_len = 0;
-                }
-            }
-            self.rebuild_item_count();
-            self.needs_load_recent = false;
+            self.load_recent(k);
             if self.item_count != old_count {
-                ctx.request_full_redraw();
+                ctx.mark_dirty(CONTENT_REGION);
             }
         }
 
         if self.needs_load_bookmarks {
-            self.bm_count = k.bookmark_cache().load_all(&mut self.bm_entries);
-            // resolve titles from dir cache
-            let _ = k.ensure_dir_cache_loaded();
+            self.bm_count = shared.bookmarks.load_all(&mut self.bm_entries);
+            let _ = shared.library.ensure_loaded(k);
             for i in 0..self.bm_count {
                 let entry = &self.bm_entries[i];
                 let fname = &entry.filename[..entry.name_len as usize];
-                if let Some((title, len)) = k.dir_cache_mut().find_title(fname) {
+                if let Some((title, len)) = shared.library.find_title(fname) {
                     let mut tbuf = [0u8; 96];
                     let n = (len as usize).min(96);
                     tbuf[..n].copy_from_slice(&title[..n]);
@@ -327,11 +334,17 @@ impl App<AppId> for HomeApp {
             self.needs_load_bookmarks = false;
             if self.state == HomeState::ShowBookmarks {
                 ctx.mark_dirty(self.bm_list_region());
+                ctx.mark_dirty(self.bm_status_region());
             }
         }
     }
 
-    fn on_event(&mut self, event: ActionEvent, ctx: &mut AppContext) -> Transition {
+    fn on_event(
+        &mut self,
+        event: ActionEvent,
+        ctx: &mut AppContext,
+        _shared: &mut AppServices,
+    ) -> Transition {
         match self.state {
             HomeState::Menu => self.on_event_menu(event, ctx),
             HomeState::ShowBookmarks => self.on_event_bookmarks(event, ctx),
@@ -370,7 +383,7 @@ impl HomeApp {
                     self.bm_scroll = 0;
                     self.needs_load_bookmarks = true;
                     self.state = HomeState::ShowBookmarks;
-                    ctx.request_full_redraw();
+                    ctx.mark_dirty(CONTENT_REGION);
                     Transition::None
                 }
             },
@@ -382,7 +395,7 @@ impl HomeApp {
         match event {
             ActionEvent::Press(Action::Back) | ActionEvent::LongPress(Action::Back) => {
                 self.state = HomeState::Menu;
-                ctx.request_full_redraw();
+                ctx.mark_dirty(CONTENT_REGION);
                 Transition::None
             }
 
@@ -514,6 +527,12 @@ impl HomeApp {
                 .alignment(Alignment::CenterRight);
             let _ = write!(status, "{}/{}", self.bm_selected + 1, self.bm_count);
             status.draw(strip).unwrap();
+        } else {
+            self.bm_status_region()
+                .to_rect()
+                .into_styled(PrimitiveStyle::with_fill(BinaryColor::Off))
+                .draw(strip)
+                .unwrap();
         }
 
         if self.bm_count == 0 {
@@ -537,6 +556,12 @@ impl HomeApp {
                 BitmapLabel::new(region, name, self.ui_fonts.body)
                     .alignment(Alignment::CenterLeft)
                     .inverted(idx == self.bm_selected)
+                    .draw(strip)
+                    .unwrap();
+            } else {
+                region
+                    .to_rect()
+                    .into_styled(PrimitiveStyle::with_fill(BinaryColor::Off))
                     .draw(strip)
                     .unwrap();
             }

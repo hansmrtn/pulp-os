@@ -11,4 +11,5 @@ pub use pulp_kernel::kernel;
 
 pub mod apps;
 pub mod fonts;
+pub mod state;
 pub mod ui;

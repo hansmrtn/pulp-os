@@ -46,7 +46,9 @@ pub async fn input_task(mut input: InputDriver) -> ! {
         }
 
         if let Some(ev) = input.poll() {
-            let _ = INPUT_EVENTS.try_send(ev);
+            if INPUT_EVENTS.try_send(ev).is_err() {
+                log::warn!("input: channel full, dropping {:?}", ev);
+            }
             IDLE_RESET.signal(());
             idle_ticks = 0; // reset to fast polling on any event
         } else {

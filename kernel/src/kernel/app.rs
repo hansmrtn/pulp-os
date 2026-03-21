@@ -17,7 +17,6 @@ use embassy_time::Instant;
 use esp_hal::delay::Delay;
 
 use crate::board::Epd;
-use crate::board::action::ActionEvent;
 use crate::drivers::input::Event;
 use crate::drivers::sdcard::SdStorage;
 #[allow(unused_imports)]
@@ -25,8 +24,6 @@ use crate::drivers::strip::StripBuffer;
 use crate::ui::Region;
 
 use super::KernelHandle;
-use super::bookmarks::BookmarkCache;
-use super::config::{SystemSettings, WifiConfig};
 
 pub const MAX_APP_ACTIONS: usize = 6;
 
@@ -71,8 +68,6 @@ impl QuickAction {
     }
 }
 
-pub const RECENT_FILE: &str = "RECENT";
-
 // distros define their own AppId enum and implement this trait
 // the kernel uses HOME to initialise the nav stack and reset on
 // Transition::Home; nothing else about the concrete variants is
@@ -80,11 +75,6 @@ pub const RECENT_FILE: &str = "RECENT";
 
 pub trait AppIdType: Copy + Eq + core::fmt::Debug {
     const HOME: Self;
-}
-
-#[derive(Clone, Copy, Debug)]
-pub enum PendingSetting {
-    BookFontSize(u8),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -272,49 +262,6 @@ impl AppContext {
     }
 }
 
-// background is async for epub streaming (stream_strip_entry_async);
-// other app impls compile to immediately-ready futures
-#[allow(async_fn_in_trait)]
-pub trait App<Id> {
-    fn on_enter(&mut self, ctx: &mut AppContext, k: &mut KernelHandle<'_>);
-
-    fn on_exit(&mut self) {}
-
-    fn on_suspend(&mut self) {
-        self.on_exit();
-    }
-
-    fn on_resume(&mut self, ctx: &mut AppContext, k: &mut KernelHandle<'_>) {
-        self.on_enter(ctx, k);
-    }
-
-    fn on_event(&mut self, event: ActionEvent, ctx: &mut AppContext) -> Transition<Id>;
-
-    fn quick_actions(&self) -> &[QuickAction] {
-        &[]
-    }
-
-    fn on_quick_trigger(&mut self, _id: u8, _ctx: &mut AppContext) {}
-
-    fn on_quick_cycle_update(&mut self, _id: u8, _value: u8, _ctx: &mut AppContext) {}
-
-    fn draw(&self, strip: &mut StripBuffer);
-
-    async fn background(&mut self, _ctx: &mut AppContext, _k: &mut KernelHandle<'_>) {}
-
-    fn pending_setting(&self) -> Option<PendingSetting> {
-        None
-    }
-
-    fn save_state(&self, _bm: &mut BookmarkCache) {}
-
-    fn has_background_when_suspended(&self) -> bool {
-        false
-    }
-
-    fn background_suspended(&mut self, _k: &mut KernelHandle<'_>) {}
-}
-
 const MAX_STACK_DEPTH: usize = 4;
 
 #[derive(Debug, Clone, Copy)]
@@ -449,7 +396,7 @@ pub trait AppLayer {
 
     // active app and event dispatch
     fn active(&self) -> Self::Id;
-    fn dispatch_event(&mut self, event: Event, bm: &mut BookmarkCache) -> Transition<Self::Id>;
+    fn dispatch_event(&mut self, event: Event) -> Transition<Self::Id>;
     fn apply_transition(&mut self, t: Transition<Self::Id>, k: &mut KernelHandle<'_>);
 
     // background work (SD I/O, caching); async for epub streaming
@@ -463,27 +410,21 @@ pub trait AppLayer {
     fn ctx_mut(&mut self) -> &mut AppContext;
 
     // system configuration
-    fn system_settings(&self) -> &SystemSettings;
-    fn settings_loaded(&self) -> bool;
+    fn sleep_timeout(&self) -> u16;
     fn ghost_clear_every(&self) -> u32;
-    fn wifi_config(&self) -> &WifiConfig;
 
     // boot-time init: load settings, populate caches, enter first app
     fn load_eager_settings(&mut self, k: &mut KernelHandle<'_>);
     fn load_initial_state(&mut self, k: &mut KernelHandle<'_>);
     fn enter_initial(&mut self, k: &mut KernelHandle<'_>);
 
-    // session persistence: save/restore active app across sleep/wake
-    // using RTC FAST memory (survives deep sleep, zeroed on power-on)
-    //
-    // collect_session writes app state to the provided RtcSession struct
-    // apply_session restores app state from RtcSession, returns true if successful
-    fn collect_session(&self, session: &mut super::rtc_session::RtcSession);
-    fn apply_session(
-        &mut self,
-        session: &super::rtc_session::RtcSession,
-        k: &mut KernelHandle<'_>,
-    ) -> bool;
+    // distro-owned persistence hooks
+    fn housekeeping(&mut self, k: &mut KernelHandle<'_>);
+    fn prepare_sleep(&mut self, k: &mut KernelHandle<'_>);
+
+    // resume payload encode/decode; kernel stores the opaque bytes in RTC FAST
+    fn save_resume_data(&self, out: &mut [u8]) -> Option<usize>;
+    fn restore_resume_data(&mut self, data: &[u8], k: &mut KernelHandle<'_>) -> bool;
 
     // true when the active app wants to take over the main loop
     // (e.g. wifi upload mode bypasses the normal event dispatch)

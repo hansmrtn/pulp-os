@@ -21,8 +21,8 @@ use crate::drivers::strip::StripBuffer;
 use crate::fonts;
 use crate::kernel::KernelHandle;
 use crate::kernel::app::AppLayer;
-use crate::kernel::bookmarks::BookmarkCache;
-use crate::kernel::config::{SystemSettings, WifiConfig};
+use crate::state::AppServices;
+use crate::state::session;
 use crate::ui::Region;
 
 // monomorphized dispatch from AppId to concrete app type;
@@ -95,6 +95,7 @@ pub(crate) use with_app_ref;
 
 pub struct AppManager {
     pub launcher: &'static mut Launcher,
+    pub shared: &'static mut AppServices,
 
     pub home: &'static mut HomeApp,
     pub files: &'static mut FilesApp,
@@ -108,9 +109,12 @@ pub struct AppManager {
 }
 
 impl AppManager {
+    const SCREEN_REGION: Region = Region::new(0, 0, SCREEN_W, SCREEN_H);
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         launcher: &'static mut Launcher,
+        shared: &'static mut AppServices,
         home: &'static mut HomeApp,
         files: &'static mut FilesApp,
         reader: &'static mut ReaderApp,
@@ -121,6 +125,7 @@ impl AppManager {
     ) -> Self {
         Self {
             launcher,
+            shared,
             home,
             files,
             reader,
@@ -167,14 +172,14 @@ impl AppManager {
     }
 
     pub fn load_eager_settings(&mut self, k: &mut KernelHandle<'_>) {
-        self.settings.load_eager(k);
+        self.shared.load_eager(k);
         self.propagate_fonts();
         self.sync_button_config();
     }
 
     // sync button mapper and label widget from settings
     pub fn sync_button_config(&mut self) {
-        let swap = self.settings.system_settings().swap_buttons;
+        let swap = self.shared.settings.system_settings().swap_buttons;
         self.mapper.set_swap(swap);
         if self.bumps.set_swap(swap) {
             // labels changed, need to redraw the button bar
@@ -192,91 +197,75 @@ impl AppManager {
     }
 
     pub fn enter_initial(&mut self, k: &mut KernelHandle<'_>) {
-        self.home.on_enter(&mut self.launcher.ctx, k);
+        self.home.on_enter(&mut self.launcher.ctx, self.shared, k);
     }
 
-    // collect session state to RTC memory struct before sleep
-    pub fn collect_session(&self, session: &mut crate::kernel::rtc_session::RtcSession) {
-        use crate::kernel::rtc_session::MAX_NAV_STACK;
-
-        // save navigation stack
+    pub fn save_resume_data(&self, out: &mut [u8]) -> Option<usize> {
+        let mut session = session::SessionData::new();
         session.nav_depth = self.launcher.depth() as u8;
-        for i in 0..MAX_NAV_STACK {
+        for i in 0..session::MAX_NAV_STACK {
             session.nav_stack[i] = if i < self.launcher.depth() {
-                self.launcher.stack_at(i) as u8
+                self.launcher.stack_at(i).as_raw()
             } else {
-                0
+                AppId::Home.as_raw()
             };
         }
 
-        // save reader state
         session.reader_filename_len = self.reader.filename_len() as u8;
         let len = session.reader_filename_len as usize;
         session.reader_filename[..len].copy_from_slice(self.reader.filename_bytes());
-        session.reader_is_epub = self.reader.is_epub() as u8;
+        session.reader_is_epub = self.reader.is_epub();
         session.reader_chapter = self.reader.chapter();
-        session.reader_page = self.reader.page() as u16;
         session.reader_byte_offset = self.reader.byte_offset();
         session.reader_font_size = self.reader.font_size_idx();
 
-        // save files state
         session.files_scroll = self.files.scroll() as u16;
         session.files_selected = self.files.selected() as u8;
         session.files_total = self.files.total() as u16;
 
-        // save home state
         session.home_state = self.home.state_id();
         session.home_selected = self.home.selected() as u8;
         session.home_bm_selected = self.home.bm_selected() as u8;
         session.home_bm_scroll = self.home.bm_scroll() as u8;
 
-        // save settings cache
-        let ss = self.settings.system_settings();
-        session.settings_sleep_timeout = ss.sleep_timeout;
-        session.settings_ghost_clear = ss.ghost_clear_every;
-        session.settings_book_font = ss.book_font_size_idx;
-        session.settings_ui_font = ss.ui_font_size_idx;
-        session.settings_valid = 1;
-
+        let len = session.encode(out)?;
         log::info!(
             "session: collected nav_depth={} active={:?}",
             session.nav_depth,
             self.launcher.active()
         );
+        Some(len)
     }
 
-    // restore session from RTC memory; returns true if successful
-    pub fn apply_session(
-        &mut self,
-        session: &crate::kernel::rtc_session::RtcSession,
-        k: &mut KernelHandle<'_>,
-    ) -> bool {
-        // validate session data
-        if session.nav_depth == 0 || session.nav_depth > 4 {
-            log::warn!("session: invalid nav_depth {}", session.nav_depth);
+    pub fn restore_resume_data(&mut self, data: &[u8], k: &mut KernelHandle<'_>) -> bool {
+        let session = match session::SessionData::decode(data) {
+            Some(session) => session,
+            None => {
+                log::warn!("session: invalid payload");
+                return false;
+            }
+        };
+
+        if AppId::from_raw(session.nav_stack[0]) != Some(AppId::Home) {
+            log::warn!("session: invalid root app id {}", session.nav_stack[0]);
             return false;
         }
 
-        // restore navigation stack
-        self.launcher.restore_stack(
-            session.nav_depth as usize,
-            &session.nav_stack,
-            |id| match id {
-                0 => AppId::Home,
-                1 => AppId::Files,
-                2 => AppId::Reader,
-                3 => AppId::Settings,
-                _ => AppId::Home,
-            },
-        );
+        for raw in &session.nav_stack[..session.nav_depth as usize] {
+            if AppId::from_raw(*raw).is_none() {
+                log::warn!("session: invalid app id {}", raw);
+                return false;
+            }
+        }
 
-        log::info!(
-            "session: restored nav stack depth={} active={:?}",
-            session.nav_depth,
-            self.launcher.active()
-        );
+        self.launcher
+            .restore_stack(session.nav_depth as usize, &session.nav_stack, |id| {
+                AppId::from_raw(id).unwrap_or(AppId::Home)
+            });
 
-        // restore home state (always in stack)
+        self.propagate_fonts();
+
+        self.home.on_enter(&mut self.launcher.ctx, self.shared, k);
         self.home.restore_state(
             session.home_state,
             session.home_selected as usize,
@@ -284,91 +273,71 @@ impl AppManager {
             session.home_bm_scroll as usize,
         );
 
-        // restore files state if in stack
-        if self.launcher.contains(AppId::Files) {
-            self.files.restore_state(
-                session.files_scroll as usize,
-                session.files_selected as usize,
-                session.files_total as usize,
-            );
-        }
-
-        // restore reader state if active or in stack
-        if self.launcher.active() == AppId::Reader || self.launcher.contains(AppId::Reader) {
-            let filename = &session.reader_filename[..session.reader_filename_len as usize];
-            self.reader.restore_state(
-                filename,
-                session.reader_is_epub != 0,
-                session.reader_chapter,
-                session.reader_page as usize,
-                session.reader_byte_offset,
-                session.reader_font_size,
-            );
-        }
-
-        // propagate fonts before entering apps
-        self.propagate_fonts();
-
-        // enter apps in stack order (bottom to top)
-        // Home is always at bottom
-        self.home.on_enter(&mut self.launcher.ctx, k);
-
-        // for apps above Home, call on_suspend for suspended ones, on_enter for active
         let depth = self.launcher.depth();
+        if depth > 1 {
+            self.home.on_suspend(self.shared);
+        }
+
         for i in 1..depth {
             let app_id = self.launcher.stack_at(i);
-            let is_active = i == depth - 1;
+            let is_active = i + 1 == depth;
 
             match app_id {
                 AppId::Files => {
-                    if is_active {
-                        self.files.on_enter(&mut self.launcher.ctx, k);
-                    } else {
-                        // Files was pushed then another app pushed on top
-                        self.files.on_enter(&mut self.launcher.ctx, k);
-                        self.files.on_suspend();
+                    self.files.on_enter(&mut self.launcher.ctx, self.shared, k);
+                    self.files.restore_state(
+                        session.files_scroll as usize,
+                        session.files_selected as usize,
+                        session.files_total as usize,
+                    );
+                    if !is_active {
+                        self.files.on_suspend(self.shared);
                     }
                 }
                 AppId::Reader => {
-                    if is_active {
-                        // set message for reader to know filename
-                        let filename =
-                            &session.reader_filename[..session.reader_filename_len as usize];
-                        self.launcher.ctx.set_message(filename);
-                        self.reader.on_enter(&mut self.launcher.ctx, k);
+                    let filename = &session.reader_filename[..session.reader_filename_len as usize];
+                    self.launcher.ctx.set_message(filename);
+                    self.reader.on_enter(&mut self.launcher.ctx, self.shared, k);
+                    self.reader.restore_state(
+                        filename,
+                        session.reader_is_epub,
+                        session.reader_chapter,
+                        0,
+                        session.reader_byte_offset,
+                        session.reader_font_size,
+                    );
+                    if !is_active {
+                        self.reader.on_suspend(self.shared);
                     }
                 }
                 AppId::Settings => {
-                    if is_active {
-                        self.settings.on_enter(&mut self.launcher.ctx, k);
+                    self.settings
+                        .on_enter(&mut self.launcher.ctx, self.shared, k);
+                    if !is_active {
+                        self.settings.on_suspend(self.shared);
                     }
                 }
-                _ => {}
-            }
-
-            // suspend apps that aren't the top
-            if !is_active {
-                match app_id {
-                    AppId::Home => self.home.on_suspend(),
-                    AppId::Files => {} // already handled above
-                    _ => {}
-                }
+                AppId::Home | AppId::Upload => {}
             }
         }
 
-        // mark full redraw needed
         self.launcher.ctx.request_full_redraw();
 
+        log::info!(
+            "session: restored nav stack depth={} active={:?}",
+            session.nav_depth,
+            self.launcher.active()
+        );
         true
     }
 
     // power-button long-press must be intercepted by the scheduler
     // before calling this method
-    pub fn dispatch_event(&mut self, hw_event: Event, bm_cache: &mut BookmarkCache) -> Transition {
+    pub fn dispatch_event(&mut self, hw_event: Event) -> Transition {
         let event = self.mapper.map_event(hw_event);
 
         if self.quick_menu.open {
-            return self.handle_quick_menu(event, bm_cache);
+            return self.handle_quick_menu(event);
         }
 
         if matches!(event, ActionEvent::Press(Action::Menu)) {
@@ -381,15 +350,11 @@ impl AppManager {
 
         let active = self.launcher.active();
         with_app!(active, self, |app| {
-            app.on_event(event, &mut self.launcher.ctx)
+            app.on_event(event, &mut self.launcher.ctx, self.shared)
         })
     }
 
-    fn handle_quick_menu(
-        &mut self,
-        event: ActionEvent,
-        bm_cache: &mut BookmarkCache,
-    ) -> Transition {
+    fn handle_quick_menu(&mut self, event: ActionEvent) -> Transition {
         let action = match event {
             ActionEvent::Press(a) | ActionEvent::Repeat(a) => a,
             _ => return Transition::None,
@@ -415,7 +380,7 @@ impl AppManager {
 
             QuickMenuResult::RefreshScreen => {
                 self.sync_quick_menu();
-                self.launcher.ctx.request_full_redraw();
+                self.launcher.ctx.mark_dirty(Self::SCREEN_REGION);
                 Transition::None
             }
 
@@ -430,10 +395,8 @@ impl AppManager {
                 self.sync_quick_menu();
 
                 with_app!(active, self, |app| {
-                    app.on_quick_trigger(id, &mut self.launcher.ctx);
-                    // Save app state after trigger (e.g. font change
-                    // may invalidate the reader's current page offset).
-                    app.save_state(bm_cache);
+                    app.on_quick_trigger(id, &mut self.launcher.ctx, self.shared);
+                    app.save_state(self.shared);
                 });
 
                 self.launcher.ctx.mark_dirty(region);
@@ -448,13 +411,17 @@ impl AppManager {
 
             if nav.from != AppId::Upload {
                 with_app!(nav.from, self, |app| {
-                    app.save_state(k.bookmark_cache_mut());
+                    app.save_state(self.shared);
                     if nav.suspend {
-                        app.on_suspend();
+                        app.on_suspend(self.shared);
                     } else {
-                        app.on_exit();
+                        app.on_exit(self.shared);
                     }
                 });
+            }
+
+            if nav.from == AppId::Settings {
+                let _ = self.shared.settings.save_if_dirty(k);
             }
 
             self.propagate_fonts();
@@ -463,21 +430,19 @@ impl AppManager {
             if nav.to != AppId::Upload {
                 if nav.resume {
                     with_app!(nav.to, self, |app| {
-                        app.on_resume(&mut self.launcher.ctx, k)
+                        app.on_resume(&mut self.launcher.ctx, self.shared, k)
                     });
                 } else {
                     with_app!(nav.to, self, |app| {
-                        app.on_enter(&mut self.launcher.ctx, k)
+                        app.on_enter(&mut self.launcher.ctx, self.shared, k)
                     });
                 }
             }
 
             if nav.resume {
-                self.launcher
-                    .ctx
-                    .mark_dirty(Region::new(0, 0, SCREEN_W, SCREEN_H));
+                self.launcher.ctx.mark_dirty(Self::SCREEN_REGION);
             } else {
-                self.launcher.ctx.request_full_redraw();
+                self.launcher.ctx.mark_dirty(Self::SCREEN_REGION);
             }
         }
     }
@@ -485,14 +450,14 @@ impl AppManager {
     pub async fn run_background(&mut self, k: &mut KernelHandle<'_>) {
         let active = self.launcher.active();
         with_app!(active, self, |app| {
-            app.background(&mut self.launcher.ctx, k).await
+            app.background(&mut self.launcher.ctx, self.shared, k).await
         });
 
         for &id in &[AppId::Home, AppId::Files, AppId::Reader, AppId::Settings] {
             if id != active {
                 with_app!(id, self, |app| {
                     if app.has_background_when_suspended() {
-                        app.background_suspended(k);
+                        app.background_suspended(self.shared, k);
                     }
                 });
             }
@@ -527,7 +492,7 @@ impl AppManager {
     }
 
     pub fn propagate_fonts(&mut self) {
-        let ss = self.settings.system_settings();
+        let ss = self.shared.settings.system_settings();
         let ui_idx = ss.ui_font_size_idx;
         let book_idx = ss.book_font_size_idx;
         let theme_idx = ss.reading_theme;
@@ -550,7 +515,7 @@ impl AppManager {
         for id in 0..MAX_APP_ACTIONS as u8 {
             if let Some(value) = self.quick_menu.app_cycle_value(id) {
                 with_app!(active, self, |app| {
-                    app.on_quick_cycle_update(id, value, &mut self.launcher.ctx);
+                    app.on_quick_cycle_update(id, value, &mut self.launcher.ctx, self.shared);
                 });
             }
         }
@@ -559,10 +524,10 @@ impl AppManager {
         if let Some(setting) = pending {
             match setting {
                 PendingSetting::BookFontSize(idx) => {
-                    let ss = self.settings.system_settings_mut();
+                    let ss = self.shared.settings.system_settings_mut();
                     if ss.book_font_size_idx != idx {
                         ss.book_font_size_idx = idx;
-                        self.settings.mark_save_needed();
+                        self.shared.settings.mark_dirty();
                     }
                 }
             }
@@ -570,26 +535,13 @@ impl AppManager {
     }
 
     #[inline]
-    pub fn system_settings(&self) -> &crate::kernel::config::SystemSettings {
-        self.settings.system_settings()
+    pub fn sleep_timeout(&self) -> u16 {
+        self.shared.settings.system_settings().sleep_timeout
     }
 
     #[inline]
-    pub fn settings_loaded(&self) -> bool {
-        self.settings.is_loaded()
-    }
-
-    #[inline]
-    pub fn wifi_config(&self) -> &crate::kernel::config::WifiConfig {
-        self.settings.wifi_config()
-    }
-
     pub fn ghost_clear_every(&self) -> u32 {
-        if self.settings.is_loaded() {
-            self.settings.system_settings().ghost_clear_every as u32
-        } else {
-            crate::kernel::DEFAULT_GHOST_CLEAR_EVERY
-        }
+        self.shared.settings.system_settings().ghost_clear_every as u32
     }
 }
 
@@ -601,8 +553,8 @@ impl AppLayer for AppManager {
         self.launcher.active()
     }
 
-    fn dispatch_event(&mut self, event: Event, bm: &mut BookmarkCache) -> Transition {
-        AppManager::dispatch_event(self, event, bm)
+    fn dispatch_event(&mut self, event: Event) -> Transition {
+        AppManager::dispatch_event(self, event)
     }
 
     fn apply_transition(&mut self, t: Transition, k: &mut KernelHandle<'_>) {
@@ -637,20 +589,12 @@ impl AppLayer for AppManager {
         &mut self.launcher.ctx
     }
 
-    fn system_settings(&self) -> &SystemSettings {
-        self.settings.system_settings()
-    }
-
-    fn settings_loaded(&self) -> bool {
-        self.settings.is_loaded()
+    fn sleep_timeout(&self) -> u16 {
+        AppManager::sleep_timeout(self)
     }
 
     fn ghost_clear_every(&self) -> u32 {
         AppManager::ghost_clear_every(self)
-    }
-
-    fn wifi_config(&self) -> &WifiConfig {
-        self.settings.wifi_config()
     }
 
     fn load_eager_settings(&mut self, k: &mut KernelHandle<'_>) {
@@ -665,16 +609,20 @@ impl AppLayer for AppManager {
         AppManager::enter_initial(self, k);
     }
 
-    fn collect_session(&self, session: &mut crate::kernel::rtc_session::RtcSession) {
-        AppManager::collect_session(self, session);
+    fn housekeeping(&mut self, k: &mut KernelHandle<'_>) {
+        self.shared.housekeeping(k);
     }
 
-    fn apply_session(
-        &mut self,
-        session: &crate::kernel::rtc_session::RtcSession,
-        k: &mut KernelHandle<'_>,
-    ) -> bool {
-        AppManager::apply_session(self, session, k)
+    fn prepare_sleep(&mut self, k: &mut KernelHandle<'_>) {
+        self.shared.prepare_sleep(k);
+    }
+
+    fn save_resume_data(&self, out: &mut [u8]) -> Option<usize> {
+        AppManager::save_resume_data(self, out)
+    }
+
+    fn restore_resume_data(&mut self, data: &[u8], k: &mut KernelHandle<'_>) -> bool {
+        AppManager::restore_resume_data(self, data, k)
     }
 
     fn needs_special_mode(&self) -> bool {
@@ -700,11 +648,13 @@ impl AppLayer for AppManager {
             strip,
             delay,
             sd,
-            self.settings.system_settings().ui_font_size_idx,
+            self.shared.settings.system_settings().ui_font_size_idx,
             &*self.bumps,
-            self.settings.wifi_config(),
+            self.shared.settings.wifi_config(),
         )
         .await;
+
+        self.shared.library.invalidate();
     }
 
     fn suppress_deferred_input(&self) -> bool {

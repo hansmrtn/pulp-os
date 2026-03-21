@@ -42,6 +42,8 @@ impl EventQueue {
                 return;
             }
         }
+
+        log::warn!("input: local queue full, dropping {:?}", ev);
     }
 
     fn pop(&mut self) -> Option<Event> {

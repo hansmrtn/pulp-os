@@ -20,8 +20,8 @@ use crate::drivers::storage;
 use crate::drivers::strip::StripBuffer;
 use crate::fonts;
 use crate::fonts::bitmap::BitmapFont;
-use crate::kernel::config::WifiConfig;
 use crate::kernel::tasks;
+use crate::state::settings::WifiConfig;
 use crate::ui::{
     Alignment, BitmapLabel, ButtonFeedback, CONTENT_TOP, LARGE_MARGIN, Region, stack_fmt,
 };
@@ -59,6 +59,7 @@ const MDNS_RESPONSE_LEN: usize = 38;
 
 const MAX_BOUNDARY_LEN: usize = 120;
 const WORK_BUF_SIZE: usize = 2048;
+const TEMP_UPLOAD_NAME: &str = "PULPUP.TMP";
 
 // TCP buffer sizes
 
@@ -628,7 +629,8 @@ async fn handle_upload(
 
     info!("upload: receiving file '{}'", name_str);
 
-    storage::write_file(sd, name_str, &[]).map_err(|_| "write failed")?;
+    let _ = storage::delete_file(sd, TEMP_UPLOAD_NAME);
+    storage::write_file(sd, TEMP_UPLOAD_NAME, &[]).map_err(|_| "write failed")?;
 
     // holdback last end_marker.len() bytes to detect boundary spanning two reads
 
@@ -637,17 +639,19 @@ async fn handle_upload(
     loop {
         if let Some(pos) = find_subsequence(&work[..filled], end_marker) {
             if pos > 0 {
-                storage::append_root_file(sd, name_str, &work[..pos])
+                storage::append_root_file(sd, TEMP_UPLOAD_NAME, &work[..pos])
                     .map_err(|_| "write failed")?;
                 total_written += pos as u32;
             }
+            finalize_upload(sd, TEMP_UPLOAD_NAME, name_str)?;
             info!("upload: complete, {} bytes written", total_written);
             return Ok((file_name_buf, file_name_len));
         }
 
         if filled > end_marker.len() {
             let safe = filled - end_marker.len();
-            storage::append_root_file(sd, name_str, &work[..safe]).map_err(|_| "write failed")?;
+            storage::append_root_file(sd, TEMP_UPLOAD_NAME, &work[..safe])
+                .map_err(|_| "write failed")?;
             total_written += safe as u32;
 
             work.copy_within(safe..filled, 0);
@@ -659,13 +663,42 @@ async fn handle_upload(
             .await
             .map_err(|_| "read error during upload")?;
         if n == 0 {
-            if filled > 0 {
-                let _ = storage::append_root_file(sd, name_str, &work[..filled]);
-            }
+            let _ = storage::delete_file(sd, TEMP_UPLOAD_NAME);
             return Err("upload incomplete");
         }
         filled += n;
     }
+}
+
+fn finalize_upload(sd: &SdStorage, temp_name: &str, final_name: &str) -> Result<(), &'static str> {
+    if storage::file_size(sd, final_name).is_ok() {
+        let _ = storage::delete_file(sd, temp_name);
+        return Err("file exists; delete first");
+    }
+
+    storage::write_file(sd, final_name, &[]).map_err(|_| "write failed")?;
+
+    let size = storage::file_size(sd, temp_name).map_err(|_| "read failed")?;
+    let mut offset = 0u32;
+    let mut buf = [0u8; 1024];
+    while offset < size {
+        let want = (size - offset).min(buf.len() as u32) as usize;
+        let n = storage::read_file_chunk(sd, temp_name, offset, &mut buf[..want])
+            .map_err(|_| "read failed")?;
+        if n == 0 {
+            let _ = storage::delete_file(sd, final_name);
+            let _ = storage::delete_file(sd, temp_name);
+            return Err("read failed");
+        }
+        storage::append_root_file(sd, final_name, &buf[..n]).map_err(|_| {
+            let _ = storage::delete_file(sd, final_name);
+            "write failed"
+        })?;
+        offset += n as u32;
+    }
+
+    let _ = storage::delete_file(sd, temp_name);
+    Ok(())
 }
 
 fn extract_path(line: &[u8]) -> &[u8] {

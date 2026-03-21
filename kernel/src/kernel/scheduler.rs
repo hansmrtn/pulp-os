@@ -38,50 +38,30 @@ fn is_power_event(ev: Event) -> bool {
 }
 
 impl super::Kernel {
-    // render boot console to EPD; call before boot() to show
-    // hardware init progress in the built-in mono font
-    pub async fn show_boot_console(&mut self, console: &super::BootConsole) {
-        let draw = |s: &mut StripBuffer| console.draw(s);
-        self.epd
-            .full_refresh_async(self.strip, &mut self.delay, &draw)
-            .await;
-    }
-
     // one-time boot: load caches, settings, render the home screen
     // if waking from deep sleep with valid RTC session, restore it
     pub async fn boot<A: AppLayer>(&mut self, app_mgr: &mut A) {
         use super::rtc_session;
 
-        self.bm_cache.ensure_loaded(&self.sd);
-
-        // check for valid RTC session before loading settings
-        // (session may contain cached settings to skip SD reads)
-        let has_rtc_session = rtc_session::is_valid_session();
-        let rtc_session_data = if has_rtc_session {
-            let session = rtc_session::load();
-            info!(
-                "boot: RTC session valid (wake count {})",
-                session.wake_count()
-            );
-            Some(session)
+        let rtc_session_data = rtc_session::load();
+        if let Some(ref session) = rtc_session_data {
+            info!("boot: RTC session valid (seq {})", session.sequence());
         } else {
             info!("boot: no RTC session (power-on or first boot)");
-            None
-        };
+        }
 
-        // load settings - may use cached values from RTC session
         {
             let mut handle = self.handle();
             app_mgr.load_eager_settings(&mut handle);
             app_mgr.load_initial_state(&mut handle);
         }
 
-        tasks::set_idle_timeout(app_mgr.system_settings().sleep_timeout);
+        tasks::set_idle_timeout(app_mgr.sleep_timeout());
         self.log_stats();
 
         // try to restore session from RTC memory
         let restored = if let Some(session) = rtc_session_data {
-            app_mgr.apply_session(&session, &mut self.handle())
+            app_mgr.restore_resume_data(session.payload(), &mut self.handle())
         } else {
             false
         };
@@ -219,7 +199,7 @@ impl super::Kernel {
         }
 
         let suppressed_before = app_mgr.suppress_deferred_input();
-        let transition = app_mgr.dispatch_event(hw_event, &mut *self.bm_cache);
+        let transition = app_mgr.dispatch_event(hw_event);
         let power = is_power_event(hw_event);
 
         if transition != Transition::None {
@@ -239,7 +219,7 @@ impl super::Kernel {
     }
 
     // shared housekeeping body: battery, sd probe, bookmark flush, stats
-    fn poll_housekeeping_inner<A: AppLayer>(&mut self, app_mgr: &A) {
+    fn poll_housekeeping_inner<A: AppLayer>(&mut self, app_mgr: &mut A) {
         if let Some(mv) = tasks::BATTERY_MV.try_take() {
             self.cached_battery_mv = mv;
         }
@@ -248,26 +228,25 @@ impl super::Kernel {
             self.sd_ok = self.sd.probe_ok();
         }
 
-        if tasks::BOOKMARK_FLUSH_DUE.try_take().is_some() && self.bm_cache.is_dirty() {
-            self.bm_cache.flush(&self.sd);
+        if tasks::BOOKMARK_FLUSH_DUE.try_take().is_some() {
+            let mut handle = self.handle();
+            app_mgr.housekeeping(&mut handle);
         }
 
         if tasks::STATUS_DUE.try_take().is_some() {
             self.log_stats();
-            if app_mgr.settings_loaded() {
-                tasks::set_idle_timeout(app_mgr.system_settings().sleep_timeout);
-            }
+            tasks::set_idle_timeout(app_mgr.sleep_timeout());
         }
     }
 
     // returns true if idle sleep is due
-    fn poll_housekeeping<A: AppLayer>(&mut self, app_mgr: &A) -> bool {
+    fn poll_housekeeping<A: AppLayer>(&mut self, app_mgr: &mut A) -> bool {
         self.poll_housekeeping_inner(app_mgr);
         tasks::IDLE_SLEEP_DUE.try_take().is_some()
     }
 
     // housekeeping without idle-sleep check; never sleep mid-refresh
-    fn poll_housekeeping_waveform<A: AppLayer>(&mut self, app_mgr: &A) {
+    fn poll_housekeeping_waveform<A: AppLayer>(&mut self, app_mgr: &mut A) {
         self.poll_housekeeping_inner(app_mgr);
     }
 
@@ -442,7 +421,7 @@ impl super::Kernel {
 
                 let suppressed_before = app_mgr.suppress_deferred_input();
                 if !suppressed_before {
-                    let t = app_mgr.dispatch_event(hw_event, &mut *self.bm_cache);
+                    let t = app_mgr.dispatch_event(hw_event);
                     let power = is_power_event(hw_event);
 
                     if t != Transition::None && deferred.is_none() {
@@ -467,16 +446,23 @@ impl super::Kernel {
     async fn sleep_with_session<A: AppLayer>(&mut self, app_mgr: &mut A, reason: &str) {
         use super::rtc_session;
 
-        // collect session state from app layer
-        let mut session = rtc_session::RtcSession::zeroed();
-        app_mgr.collect_session(&mut session);
+        let mut payload = [0u8; rtc_session::RTC_PAYLOAD_CAP];
+        if let Some(len) = app_mgr.save_resume_data(&mut payload) {
+            if let Some(sequence) = rtc_session::save(&payload[..len]) {
+                info!("session: saved {} bytes to RTC (seq {})", len, sequence);
+            } else {
+                rtc_session::clear();
+                info!("session: resume payload too large, RTC session cleared");
+            }
+        } else {
+            rtc_session::clear();
+            info!("session: no resume payload, RTC session cleared");
+        }
 
-        // increment wake count for debugging
-        session.increment_wake_count();
-
-        // save to RTC memory (will be valid on next wake)
-        rtc_session::save(&session);
-        info!("session: saved to RTC memory");
+        {
+            let mut handle = self.handle();
+            app_mgr.prepare_sleep(&mut handle);
+        }
 
         self.enter_sleep(reason).await;
     }
@@ -497,10 +483,6 @@ impl super::Kernel {
         use esp_hal::rtc_cntl::sleep::{RtcSleepConfig, RtcioWakeupSource, WakeupLevel};
 
         info!("{}: entering sleep...", reason);
-
-        if self.bm_cache.is_dirty() {
-            self.bm_cache.flush(&self.sd);
-        }
 
         self.sd_card_sleep();
 

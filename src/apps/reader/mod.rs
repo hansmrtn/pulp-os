@@ -27,9 +27,11 @@ use crate::error::{Error, ErrorKind};
 use crate::fonts;
 use crate::kernel::KernelHandle;
 use crate::kernel::QuickAction;
-use crate::kernel::bookmarks;
 use crate::kernel::work_queue;
 use crate::kernel::work_queue::DecodedImage;
+use crate::state::AppServices;
+use crate::state::bookmarks;
+use crate::state::settings;
 use crate::ui::{Alignment, CONTENT_TOP, HEADER_W, Region, StackFmt, TITLE_Y_OFFSET};
 use smol_epub::cache;
 use smol_epub::epub::{self, EpubMeta, EpubSpine, EpubToc, TocSource};
@@ -476,7 +478,7 @@ impl ReaderApp {
     }
 
     fn apply_theme_layout(&mut self) {
-        let theme = crate::kernel::config::reading_theme(self.reading_theme_idx);
+        let theme = settings::reading_theme(self.reading_theme_idx);
         self.text_margin = theme.margin_h;
         self.text_y = TEXT_Y + theme.margin_v;
         self.text_w = (SCREEN_W - 2 * self.text_margin) as u32;
@@ -683,7 +685,7 @@ impl ReaderApp {
         self.font_ascent = LINE_H;
         self.max_lines = LINES_PER_PAGE as u8;
 
-        let theme = crate::kernel::config::reading_theme(self.reading_theme_idx);
+        let theme = settings::reading_theme(self.reading_theme_idx);
         let spacing_pct = theme.line_spacing_pct;
 
         if fonts::font_data::HAS_REGULAR {
@@ -902,6 +904,10 @@ fn draw_chrome_text(
     align: Alignment,
     font: Option<&'static BitmapFont>,
 ) {
+    if !region.intersects(strip.logical_window()) {
+        return;
+    }
+
     region
         .to_rect()
         .into_styled(PrimitiveStyle::with_fill(BinaryColor::Off))
@@ -923,7 +929,12 @@ fn draw_chrome_text(
 }
 
 impl App<AppId> for ReaderApp {
-    fn on_enter(&mut self, ctx: &mut AppContext, _k: &mut KernelHandle<'_>) {
+    fn on_enter(
+        &mut self,
+        ctx: &mut AppContext,
+        _shared: &mut AppServices,
+        _k: &mut KernelHandle<'_>,
+    ) {
         let msg = ctx.message();
         let len = msg.len().min(32);
         self.filename[..len].copy_from_slice(&msg[..len]);
@@ -965,7 +976,7 @@ impl App<AppId> for ReaderApp {
         ctx.mark_dirty(PAGE_REGION);
     }
 
-    fn on_exit(&mut self) {
+    fn on_exit(&mut self, _shared: &mut AppServices) {
         // Cancel any in-flight background cache work so the worker
         // doesn't write stale results after we switch books.
         if self.is_epub {
@@ -987,12 +998,17 @@ impl App<AppId> for ReaderApp {
         }
     }
 
-    fn on_suspend(&mut self) {
+    fn on_suspend(&mut self, _shared: &mut AppServices) {
         // background caching continues while suspended -- the worker
         // task runs independently and our work_gen stays valid
     }
 
-    fn on_resume(&mut self, ctx: &mut AppContext, _k: &mut KernelHandle<'_>) {
+    fn on_resume(
+        &mut self,
+        ctx: &mut AppContext,
+        _shared: &mut AppServices,
+        _k: &mut KernelHandle<'_>,
+    ) {
         // Restore our generation so the worker considers in-flight
         // results current again (another app may have submitted work
         // under a different generation while we were suspended).
@@ -1016,18 +1032,23 @@ impl App<AppId> for ReaderApp {
         ctx.mark_dirty(PAGE_REGION);
     }
 
-    async fn background(&mut self, ctx: &mut AppContext, k: &mut KernelHandle<'_>) {
+    async fn background(
+        &mut self,
+        ctx: &mut AppContext,
+        shared: &mut AppServices,
+        k: &mut KernelHandle<'_>,
+    ) {
         self.bat_pct = battery::battery_percentage(k.battery_mv());
 
         if self.position_dirty && self.state == State::Ready {
-            self.save_position(k.bookmark_cache_mut());
+            self.save_position(&mut shared.bookmarks);
             self.position_dirty = false;
         }
 
         // NeedBookmark always transitions immediately to another state,
         // so handle it first and fall through to the main match.
         if self.state == State::NeedBookmark {
-            self.bookmark_load(k.bookmark_cache());
+            self.bookmark_load(&shared.bookmarks);
 
             let _ = k.write_app_data(RECENT_FILE, &self.filename[..self.filename_len]);
 
@@ -1060,7 +1081,7 @@ impl App<AppId> for ReaderApp {
                 }
             }
 
-            State::NeedOpf => match self.epub_init_opf(k) {
+            State::NeedOpf => match self.epub_init_opf(shared, k) {
                 Ok(()) => {
                     // clamp restored chapter to valid spine range
                     let spine_len = self.epub.spine.len();
@@ -1286,7 +1307,12 @@ impl App<AppId> for ReaderApp {
         }
     }
 
-    fn on_event(&mut self, event: ActionEvent, ctx: &mut AppContext) -> Transition {
+    fn on_event(
+        &mut self,
+        event: ActionEvent,
+        ctx: &mut AppContext,
+        _shared: &mut AppServices,
+    ) -> Transition {
         if self.state == State::ShowToc {
             return self.on_event_toc(event, ctx);
         }
@@ -1350,7 +1376,9 @@ impl App<AppId> for ReaderApp {
             ActionEvent::LongPress(Action::NextJump) => {
                 if self.state == State::Ready && self.pg.total_pages > 0 {
                     self.pg.page = self.pg.total_pages - 1;
+                    self.state = State::NeedPage;
                     self.position_dirty = true;
+                    ctx.set_loading(LOADING_REGION, "Loading page", 90);
                     ctx.mark_dirty(PAGE_REGION);
                 }
                 Transition::None
@@ -1360,7 +1388,9 @@ impl App<AppId> for ReaderApp {
             ActionEvent::LongPress(Action::PrevJump) => {
                 if self.state == State::Ready {
                     self.pg.page = 0;
+                    self.state = State::NeedPage;
                     self.position_dirty = true;
+                    ctx.set_loading(LOADING_REGION, "Loading page", 90);
                     ctx.mark_dirty(PAGE_REGION);
                 }
                 Transition::None
@@ -1376,7 +1406,7 @@ impl App<AppId> for ReaderApp {
         &self.qa_buf[..self.qa_count as usize]
     }
 
-    fn on_quick_trigger(&mut self, id: u8, ctx: &mut AppContext) {
+    fn on_quick_trigger(&mut self, id: u8, ctx: &mut AppContext, _shared: &mut AppServices) {
         match id {
             QA_PREV_CHAPTER => {
                 if self.is_epub && self.epub.chapter > 0 {
@@ -1416,7 +1446,13 @@ impl App<AppId> for ReaderApp {
         }
     }
 
-    fn on_quick_cycle_update(&mut self, id: u8, value: u8, _ctx: &mut AppContext) {
+    fn on_quick_cycle_update(
+        &mut self,
+        id: u8,
+        value: u8,
+        _ctx: &mut AppContext,
+        _shared: &mut AppServices,
+    ) {
         if id == QA_FONT_SIZE {
             self.book_font_size_idx = value;
             self.apply_font_metrics();
@@ -1435,20 +1471,21 @@ impl App<AppId> for ReaderApp {
         Some(PendingSetting::BookFontSize(self.book_font_size_idx))
     }
 
-    fn save_state(&self, bm: &mut bookmarks::BookmarkCache) {
-        self.save_position(bm);
+    fn save_state(&self, shared: &mut AppServices) {
+        self.save_position(&mut shared.bookmarks);
     }
 
     fn has_background_when_suspended(&self) -> bool {
         self.has_bg_work()
     }
 
-    fn background_suspended(&mut self, k: &mut KernelHandle<'_>) {
+    fn background_suspended(&mut self, _shared: &mut AppServices, k: &mut KernelHandle<'_>) {
         self.bg_work_tick(k);
     }
 
     fn draw(&self, strip: &mut StripBuffer) {
         let cf = self.chrome_font;
+        let window = strip.logical_window();
 
         draw_chrome_text(
             strip,
@@ -1565,6 +1602,10 @@ impl App<AppId> for ReaderApp {
                     let idx = self.epub.toc_scroll + i;
                     let entry = &toc_ref.entries[idx];
                     let y_top = ty + i as i32 * line_h;
+                    let line_region = Region::new(0, y_top.max(0) as u16, SCREEN_W, line_h as u16);
+                    if !line_region.intersects(window) {
+                        continue;
+                    }
                     let baseline = y_top + ascent;
                     let selected = idx == self.epub.toc_selected;
 
@@ -1598,6 +1639,11 @@ impl App<AppId> for ReaderApp {
                     let idx = self.epub.toc_scroll + i;
                     let entry = &toc_ref.entries[idx];
                     let y = ty + i as i32 * LINE_H as i32 + LINE_H as i32;
+                    let line_region =
+                        Region::new(0, (y - LINE_H as i32).max(0) as u16, SCREEN_W, LINE_H);
+                    if !line_region.intersects(window) {
+                        continue;
+                    }
                     let marker = if idx == self.epub.toc_selected {
                         "> "
                     } else {
@@ -1625,25 +1671,42 @@ impl App<AppId> for ReaderApp {
                         + ((self.text_w as i32 - img.width as i32) / 2).max(0);
                     let img_y = self.text_y as i32
                         + ((self.text_area_h as i32 - img.height as i32) / 2).max(0);
-                    strip.blit_1bpp(
-                        &img.data,
-                        0,
-                        img.width as usize,
-                        img.height as usize,
-                        img.stride,
-                        img_x,
-                        img_y,
-                        true,
+                    let img_region = Region::new(
+                        img_x.max(0) as u16,
+                        img_y.max(0) as u16,
+                        img.width,
+                        img.height,
                     );
+                    if img_region.intersects(window) {
+                        strip.blit_1bpp(
+                            &img.data,
+                            0,
+                            img.width as usize,
+                            img.height as usize,
+                            img.stride,
+                            img_x,
+                            img_y,
+                            true,
+                        );
+                    }
                 }
             } else {
                 let mut img_rendered = false;
                 for i in 0..self.pg.line_count {
                     let span = &self.pg.lines[i];
+                    let y_top = self.text_y as i32 + i as i32 * line_h;
+                    let line_region = Region::new(
+                        self.text_margin,
+                        y_top.max(0) as u16,
+                        self.text_w as u16,
+                        line_h as u16,
+                    );
+                    if !line_region.intersects(window) {
+                        continue;
+                    }
 
                     if span.is_image() {
                         if span.is_image_origin() && !img_rendered {
-                            let y_top = self.text_y as i32 + i as i32 * line_h;
                             if let Some(ref img) = self.page_img {
                                 let img_x = self.text_margin as i32
                                     + ((self.text_w as i32 - img.width as i32) / 2).max(0);
@@ -1741,10 +1804,20 @@ impl App<AppId> for ReaderApp {
             let style = MonoTextStyle::new(&FONT_9X18, BinaryColor::On);
             for i in 0..self.pg.line_count {
                 let span = self.pg.lines[i];
+                let y_top = self.text_y as i32 + i as i32 * LINE_H as i32;
+                let line_region = Region::new(
+                    self.text_margin,
+                    y_top.max(0) as u16,
+                    self.text_w as u16,
+                    LINE_H,
+                );
+                if !line_region.intersects(window) {
+                    continue;
+                }
                 let start = span.start as usize;
                 let end = start + span.len as usize;
                 let text = core::str::from_utf8(&self.pg.buf[start..end]).unwrap_or("");
-                let y = self.text_y as i32 + i as i32 * LINE_H as i32 + LINE_H as i32;
+                let y = y_top + LINE_H as i32;
                 Text::new(text, Point::new(self.text_margin as i32, y), style)
                     .draw(strip)
                     .unwrap();
@@ -1752,7 +1825,8 @@ impl App<AppId> for ReaderApp {
         }
 
         // thin progress bar at the very bottom of the screen
-        if self.state == State::Ready && self.file_size > 0 {
+        let progress_region = Region::new(0, SCREEN_H - 5, SCREEN_W, 5);
+        if self.state == State::Ready && self.file_size > 0 && progress_region.intersects(window) {
             let bar_y = (SCREEN_H - 4) as i32;
             let pct = self.progress_pct();
             let filled_w = ((pct as u32 * SCREEN_W as u32) / 100) as u16;

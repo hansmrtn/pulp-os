@@ -503,14 +503,14 @@ where
 
         delay.delay_millis(1);
 
-        for &ram_cmd in &[cmd::WRITE_RAM_RED, cmd::WRITE_RAM_BW] {
-            self.set_partial_ram_area(0, 0, WIDTH, HEIGHT);
-            self.send_command(ram_cmd);
-            delay.delay_millis(1);
+        for i in 0..STRIP_COUNT {
+            let y = i * crate::drivers::strip::STRIP_ROWS;
+            strip.begin_strip(self.rotation, i);
+            draw(strip);
 
-            for i in 0..STRIP_COUNT {
-                strip.begin_strip(self.rotation, i);
-                draw(strip);
+            for &ram_cmd in &[cmd::WRITE_RAM_RED, cmd::WRITE_RAM_BW] {
+                self.set_partial_ram_area(0, y, WIDTH, crate::drivers::strip::STRIP_ROWS);
+                self.send_command(ram_cmd);
                 self.send_data(strip.data());
             }
         }

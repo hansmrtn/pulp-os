@@ -7,10 +7,6 @@
 // kernel for the duration of an async lifecycle method
 
 pub mod app;
-pub mod bookmarks;
-pub mod config;
-pub mod console;
-pub mod dir_cache;
 pub mod handle;
 pub mod rtc_session;
 pub mod scheduler;
@@ -26,11 +22,9 @@ pub use crate::error::{Error, ErrorKind, Result, ResultExt};
 pub use crate::drivers::storage::StorageError;
 
 pub use app::{
-    App, AppContext, AppIdType, AppLayer, Launcher, NavEvent, PendingSetting, QuickAction,
-    QuickActionKind, RECENT_FILE, Redraw, Transition,
+    AppContext, AppIdType, AppLayer, Launcher, NavEvent, QuickAction, QuickActionKind, Redraw,
+    Transition,
 };
-pub use bookmarks::BookmarkCache;
-pub use console::BootConsole;
 pub use handle::KernelHandle;
 pub use wake::uptime_secs;
 
@@ -39,15 +33,9 @@ use esp_hal::delay::Delay;
 use crate::board::Epd;
 use crate::drivers::sdcard::SdStorage;
 use crate::drivers::strip::StripBuffer;
-use crate::kernel::dir_cache::DirCache;
-
-// default ghost-clear interval (overridden by settings once loaded)
-pub const DEFAULT_GHOST_CLEAR_EVERY: u32 = 10;
 
 pub struct Kernel {
     pub(crate) sd: SdStorage,
-    pub(crate) dir_cache: &'static mut DirCache,
-    pub(crate) bm_cache: &'static mut BookmarkCache,
     pub(crate) epd: Epd,
     pub(crate) strip: &'static mut StripBuffer,
     pub(crate) delay: Delay,
@@ -66,16 +54,12 @@ impl Kernel {
         sd: SdStorage,
         epd: Epd,
         strip: &'static mut StripBuffer,
-        dir_cache: &'static mut DirCache,
-        bm_cache: &'static mut BookmarkCache,
         delay: Delay,
         sd_ok: bool,
         battery_mv: u16,
     ) -> Self {
         Self {
             sd,
-            dir_cache,
-            bm_cache,
             epd,
             strip,
             delay,

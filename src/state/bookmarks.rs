@@ -1,14 +1,6 @@
-// bookmark cache: 16 slots, RAM-resident, flushed to SD on dirty
-//
-// record layout (little-endian, 48 bytes per slot):
-//   [0..4)   name_hash  u32    [8..10)  chapter    u16
-//   [4..8)   byte_offset u32   [10..12) flags      u16 (bit 0 = valid)
-//   [12..14) generation u16    [14] name_len u8  [15] pad
-//   [16..48) filename [u8;32]
+use crate::drivers::storage::TITLE_CAP;
+use crate::kernel::KernelHandle;
 
-use crate::drivers::sdcard::SdStorage;
-use crate::drivers::storage::{self, TITLE_CAP};
-// FNV-1a hash with ASCII case folding, used for bookmark filename lookups.
 pub fn fnv1a_icase(data: &[u8]) -> u32 {
     let mut h: u32 = 0x811c_9dc5;
     for &b in data {
@@ -18,7 +10,6 @@ pub fn fnv1a_icase(data: &[u8]) -> u32 {
     h
 }
 
-// little-endian helpers for binary record encoding
 #[inline]
 fn read_u16_le(buf: &[u8], off: usize) -> u16 {
     u16::from_le_bytes([buf[off], buf[off + 1]])
@@ -42,7 +33,7 @@ fn write_u32_le(buf: &mut [u8], off: usize, val: u32) {
 pub const BOOKMARK_FILE: &str = "BKMK.BIN";
 pub const SLOTS: usize = 16;
 pub const RECORD_LEN: usize = 48;
-pub const FILE_LEN: usize = SLOTS * RECORD_LEN; // 768B
+pub const FILE_LEN: usize = SLOTS * RECORD_LEN;
 pub const FILENAME_CAP: usize = 32;
 
 #[derive(Clone, Copy)]
@@ -147,10 +138,9 @@ impl BmListEntry {
     }
 }
 
-// 16-slot LRU bookmark cache; flushed to _PULP/BKMK.BIN periodically
 pub struct BookmarkCache {
     slots: [BookmarkSlot; SLOTS],
-    count: usize, // slots present in file; new saves past this extend count
+    count: usize,
     dirty: bool,
     loaded: bool,
 }
@@ -171,28 +161,19 @@ impl BookmarkCache {
         }
     }
 
-    pub fn is_dirty(&self) -> bool {
-        self.dirty
-    }
-
-    pub fn is_loaded(&self) -> bool {
-        self.loaded
-    }
-
-    pub fn ensure_loaded(&mut self, sd: &SdStorage) {
+    pub fn ensure_loaded(&mut self, k: &mut KernelHandle<'_>) {
         if self.loaded {
             return;
         }
-        self.force_load(sd);
+        self.force_load(k);
     }
 
-    pub fn force_load(&mut self, sd: &SdStorage) {
+    pub fn force_load(&mut self, k: &mut KernelHandle<'_>) {
         let mut buf = [0u8; FILE_LEN];
-        let slot_count =
-            match storage::read_file_start_in_dir(sd, storage::PULP_DIR, BOOKMARK_FILE, &mut buf) {
-                Ok((_, n)) => (n / RECORD_LEN).min(SLOTS),
-                Err(_) => 0,
-            };
+        let slot_count = match k.read_app_data_start(BOOKMARK_FILE, &mut buf) {
+            Ok((_, n)) => (n / RECORD_LEN).min(SLOTS),
+            Err(_) => 0,
+        };
 
         for i in 0..slot_count {
             let base = i * RECORD_LEN;
@@ -306,11 +287,6 @@ impl BookmarkCache {
 
         let write_slot = target.or(first_free).unwrap_or_else(|| {
             if self.count >= SLOTS {
-                // evict the least-recently-used valid slot. if no valid
-                // LRU candidate was found (every slot was invalid), they
-                // would all have been captured by first_free above, so
-                // this path is unreachable; fall back to 0 as a safe
-                // default rather than panicking
                 lru_slot.unwrap_or(0)
             } else {
                 self.count
@@ -336,7 +312,6 @@ impl BookmarkCache {
         if write_slot >= self.count {
             self.count = write_slot + 1;
         }
-        debug_assert!(self.count <= SLOTS, "bookmark count exceeds slot limit");
 
         self.dirty = true;
 
@@ -368,7 +343,7 @@ impl BookmarkCache {
         }
     }
 
-    pub fn flush(&mut self, sd: &SdStorage) {
+    pub fn flush(&mut self, k: &mut KernelHandle<'_>) {
         if !self.dirty || !self.loaded {
             return;
         }
@@ -382,7 +357,7 @@ impl BookmarkCache {
             buf[base..base + RECORD_LEN].copy_from_slice(&rec);
         }
 
-        match storage::write_file_in_dir(sd, storage::PULP_DIR, BOOKMARK_FILE, &buf[..file_len]) {
+        match k.write_app_data(BOOKMARK_FILE, &buf[..file_len]) {
             Ok(_) => {
                 self.dirty = false;
                 log::info!("bookmarks: flushed {} slots to SD", self.count);

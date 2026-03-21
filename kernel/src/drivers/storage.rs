@@ -15,7 +15,6 @@ use crate::drivers::sdcard::{SdStorage, SdStorageInner, poll_once};
 use crate::error::{Error, ErrorKind};
 
 pub const PULP_DIR: &str = "_PULP";
-pub const TITLES_FILE: &str = "TITLES.BIN";
 pub const TITLE_CAP: usize = 64;
 
 // backward-compatible alias
@@ -689,28 +688,4 @@ pub fn write_at_in_pulp(
             }
         })
     })
-}
-
-// title mapping
-
-// append a title line to _PULP/TITLES.BIN
-pub fn save_title(sd: &SdStorage, filename: &str, title: &str) -> crate::error::Result<()> {
-    let name_bytes = filename.as_bytes();
-    let title_bytes = title.as_bytes();
-    let title_len = title_bytes.len().min(TITLE_CAP);
-    let line_len = name_bytes.len() + 1 + title_len + 1; // name + \t + title + \n
-    if line_len > 128 {
-        return Err(Error::new(
-            ErrorKind::WriteFailed,
-            "save_title: line too long",
-        ));
-    }
-    let mut line = [0u8; 128];
-    line[..name_bytes.len()].copy_from_slice(name_bytes);
-    line[name_bytes.len()] = b'\t';
-    line[name_bytes.len() + 1..name_bytes.len() + 1 + title_len]
-        .copy_from_slice(&title_bytes[..title_len]);
-    line[name_bytes.len() + 1 + title_len] = b'\n';
-
-    append_file_in_dir(sd, PULP_DIR, TITLES_FILE, &line[..line_len])
 }
