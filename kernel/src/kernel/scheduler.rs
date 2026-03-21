@@ -15,7 +15,7 @@
 // idle current from ~150 uA to ~10 uA
 
 use embassy_futures::select::{Either, select};
-use embassy_time::{Duration, Ticker, with_timeout};
+use embassy_time::{Duration, Instant, Ticker, with_timeout};
 use log::info;
 
 use super::app::{AppLayer, Redraw, Transition};
@@ -42,6 +42,8 @@ impl super::Kernel {
     // if waking from deep sleep with valid RTC session, restore it
     pub async fn boot<A: AppLayer>(&mut self, app_mgr: &mut A) {
         use super::rtc_session;
+
+        let boot_started = Instant::now();
 
         let rtc_session_data = rtc_session::load();
         if let Some(ref session) = rtc_session_data {
@@ -76,8 +78,13 @@ impl super::Kernel {
                 .full_refresh_async(self.strip, &mut self.delay, &draw)
                 .await;
         }
+        self.total_full_refreshes += 1;
         let _ = app_mgr.take_redraw();
 
+        info!(
+            "perf: boot-to-first-frame {}ms",
+            Instant::now().duration_since(boot_started).as_millis()
+        );
         info!("ui ready.");
     }
 
@@ -309,14 +316,14 @@ impl super::Kernel {
                                 ctx.mark_dirty(*rem);
                             }
                             self.red_stale = true;
-                            self.partial_refreshes += 1;
+                            self.bump_partial_count();
                         } else {
                             self.red_stale = false;
                             {
                                 let draw = |s: &mut StripBuffer| app_mgr.draw(s);
                                 self.epd.partial_phase3_sync(self.strip, &rs, &draw);
                             }
-                            self.partial_refreshes += 1;
+                            self.bump_partial_count();
                             self.epd.power_off_async().await;
                         }
 
@@ -354,6 +361,7 @@ impl super::Kernel {
                     self.epd
                         .write_full_frame(self.strip, &mut self.delay, &draw);
                 }
+                self.total_full_refreshes += 1;
 
                 self.epd.start_full_update();
 
@@ -570,7 +578,7 @@ impl super::Kernel {
         let hrs = uptime / 3600;
 
         info!(
-            "stats: heap {}/{}K peak {}K | stack free {}K hwm {}K | bat {}% {}.{}V | up {}:{:02} | SD:{}",
+            "stats: heap {}/{}K peak {}K | stack free {}K hwm {}K | bat {}% {}.{}V | up {}:{:02} | SD:{} | rf p:{} f:{}",
             stats.current_usage / 1024,
             stats.size / 1024,
             stats.max_usage / 1024,
@@ -582,6 +590,8 @@ impl super::Kernel {
             hrs,
             mins,
             if self.sd_ok { "ok" } else { "--" },
+            self.total_partial_refreshes,
+            self.total_full_refreshes,
         );
     }
 }

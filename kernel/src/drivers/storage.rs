@@ -7,9 +7,10 @@
 // returns the unified Error type (re-exported as StorageError for
 // backward compat); apps receive it through KernelHandle
 
+use core::cell::RefMut;
 use core::ops::ControlFlow;
 
-use embedded_sdmmc::Mode;
+use embedded_sdmmc::{Mode, RawDirectory, RawFile};
 
 use crate::drivers::sdcard::{SdStorage, SdStorageInner, poll_once};
 use crate::error::{Error, ErrorKind};
@@ -19,6 +20,57 @@ pub const TITLE_CAP: usize = 64;
 
 // backward-compatible alias
 pub type StorageError = Error;
+
+pub struct FileCursor<'a> {
+    inner: RefMut<'a, SdStorageInner>,
+    file: RawFile,
+    parent_dir: Option<RawDirectory>,
+    label: &'static str,
+}
+
+impl FileCursor<'_> {
+    pub fn len(&self) -> crate::error::Result<u32> {
+        self.inner
+            .mgr
+            .file_length(self.file)
+            .map_err(|_| Error::new(ErrorKind::OpenFile, self.label))
+    }
+
+    pub fn seek_start(&mut self, offset: u32) -> crate::error::Result<()> {
+        self.inner
+            .mgr
+            .file_seek_from_start(self.file, offset)
+            .map_err(|_| Error::new(ErrorKind::SeekFailed, self.label))
+    }
+
+    pub fn read(&mut self, buf: &mut [u8]) -> crate::error::Result<usize> {
+        poll_once(async {
+            self.inner
+                .mgr
+                .read(self.file, buf)
+                .await
+                .map_err(|_| Error::new(ErrorKind::ReadFailed, self.label))
+        })
+    }
+
+    pub fn read_at(&mut self, offset: u32, buf: &mut [u8]) -> crate::error::Result<usize> {
+        self.seek_start(offset)?;
+        self.read(buf)
+    }
+
+    fn close_inner(&mut self) {
+        let _ = poll_once(async { self.inner.mgr.close_file(self.file).await });
+        if let Some(dir) = self.parent_dir.take() {
+            let _ = self.inner.mgr.close_dir(dir);
+        }
+    }
+}
+
+impl Drop for FileCursor<'_> {
+    fn drop(&mut self) {
+        self.close_inner();
+    }
+}
 
 #[derive(Clone, Copy)]
 pub struct DirEntry {
@@ -258,6 +310,54 @@ macro_rules! in_subdir {
 fn borrow(sd: &SdStorage) -> core::result::Result<core::cell::RefMut<'_, SdStorageInner>, Error> {
     sd.borrow_inner()
         .ok_or(Error::new(ErrorKind::NoCard, "storage::borrow"))
+}
+
+fn open_file_cursor_in_dir<'a>(
+    mut inner: RefMut<'a, SdStorageInner>,
+    dir: RawDirectory,
+    parent_dir: Option<RawDirectory>,
+    name: &str,
+    label: &'static str,
+) -> crate::error::Result<FileCursor<'a>> {
+    let file =
+        match poll_once(async { inner.mgr.open_file_in_dir(dir, name, Mode::ReadOnly).await }) {
+            Ok(file) => file,
+            Err(_) => {
+                if let Some(parent) = parent_dir {
+                    let _ = inner.mgr.close_dir(parent);
+                }
+                return Err(Error::new(ErrorKind::OpenFile, label));
+            }
+        };
+
+    Ok(FileCursor {
+        inner,
+        file,
+        parent_dir,
+        label,
+    })
+}
+
+pub fn open_root_file_cursor<'a>(
+    sd: &'a SdStorage,
+    name: &str,
+) -> crate::error::Result<FileCursor<'a>> {
+    let inner = borrow(sd)?;
+    let root = inner.root;
+    open_file_cursor_in_dir(inner, root, None, name, "open_root_cursor")
+}
+
+pub fn open_file_cursor_in_pulp<'a>(
+    sd: &'a SdStorage,
+    name: &str,
+) -> crate::error::Result<FileCursor<'a>> {
+    let mut inner = borrow(sd)?;
+    let root = inner.root;
+    let dir = match poll_once(async { inner.mgr.open_dir(root, PULP_DIR).await }) {
+        Ok(dir) => dir,
+        Err(_) => return Err(Error::new(ErrorKind::OpenDir, "open_pulp_cursor")),
+    };
+    open_file_cursor_in_dir(inner, dir, Some(dir), name, "open_pulp_cursor")
 }
 
 // root file operations

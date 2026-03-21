@@ -86,6 +86,12 @@ impl Default for HomeApp {
 }
 
 impl HomeApp {
+    fn menu_region(&self) -> Region {
+        let title_top = CONTENT_TOP + 8;
+        let bottom = self.item_regions[self.item_count.saturating_sub(1)].y + ITEM_H;
+        Region::new(0, title_top, SCREEN_W, bottom - title_top)
+    }
+
     pub fn new() -> Self {
         let uf = fonts::UiFonts::for_size(0);
         Self {
@@ -274,6 +280,21 @@ impl HomeApp {
             self.ui_fonts.heading.line_height,
         )
     }
+
+    fn mark_bm_selection_change(
+        &self,
+        ctx: &mut AppContext,
+        old_selected: usize,
+        old_scroll: usize,
+    ) {
+        if self.bm_scroll != old_scroll {
+            ctx.mark_dirty(self.bm_list_region());
+        } else {
+            ctx.mark_dirty(self.bm_row_region(old_selected - old_scroll));
+            ctx.mark_dirty(self.bm_row_region(self.bm_selected - self.bm_scroll));
+        }
+        ctx.mark_dirty(self.bm_status_region());
+    }
 }
 
 impl App<AppId> for HomeApp {
@@ -311,7 +332,7 @@ impl App<AppId> for HomeApp {
             let old_count = self.item_count;
             self.load_recent(k);
             if self.item_count != old_count {
-                ctx.mark_dirty(CONTENT_REGION);
+                ctx.mark_dirty(self.menu_region());
             }
         }
 
@@ -401,48 +422,44 @@ impl HomeApp {
 
             ActionEvent::Press(Action::Next) | ActionEvent::Repeat(Action::Next) => {
                 if self.bm_count > 0 {
-                    let old = self.bm_selected;
+                    let old_selected = self.bm_selected;
+                    let old_scroll = self.bm_scroll;
                     let vis = self.bm_visible_lines();
                     if self.bm_selected + 1 < self.bm_count {
                         self.bm_selected += 1;
                         if self.bm_selected >= self.bm_scroll + vis {
                             self.bm_scroll = self.bm_selected + 1 - vis;
-                            ctx.mark_dirty(self.bm_list_region());
-                        } else {
-                            ctx.mark_dirty(self.bm_row_region(old - self.bm_scroll));
-                            ctx.mark_dirty(self.bm_row_region(self.bm_selected - self.bm_scroll));
                         }
+                        self.mark_bm_selection_change(ctx, old_selected, old_scroll);
                     } else {
                         self.bm_selected = 0;
                         self.bm_scroll = 0;
                         ctx.mark_dirty(self.bm_list_region());
+                        ctx.mark_dirty(self.bm_status_region());
                     }
-                    ctx.mark_dirty(self.bm_status_region());
                 }
                 Transition::None
             }
 
             ActionEvent::Press(Action::Prev) | ActionEvent::Repeat(Action::Prev) => {
                 if self.bm_count > 0 {
-                    let old = self.bm_selected;
+                    let old_selected = self.bm_selected;
+                    let old_scroll = self.bm_scroll;
                     let vis = self.bm_visible_lines();
                     if self.bm_selected > 0 {
                         self.bm_selected -= 1;
                         if self.bm_selected < self.bm_scroll {
                             self.bm_scroll = self.bm_selected;
-                            ctx.mark_dirty(self.bm_list_region());
-                        } else {
-                            ctx.mark_dirty(self.bm_row_region(old - self.bm_scroll));
-                            ctx.mark_dirty(self.bm_row_region(self.bm_selected - self.bm_scroll));
                         }
+                        self.mark_bm_selection_change(ctx, old_selected, old_scroll);
                     } else {
                         self.bm_selected = self.bm_count - 1;
                         if self.bm_selected >= vis {
                             self.bm_scroll = self.bm_selected + 1 - vis;
                         }
                         ctx.mark_dirty(self.bm_list_region());
+                        ctx.mark_dirty(self.bm_status_region());
                     }
-                    ctx.mark_dirty(self.bm_status_region());
                 }
                 Transition::None
             }
@@ -450,24 +467,26 @@ impl HomeApp {
             ActionEvent::Press(Action::NextJump) => {
                 if self.bm_count > 0 {
                     let vis = self.bm_visible_lines();
+                    let old_selected = self.bm_selected;
+                    let old_scroll = self.bm_scroll;
                     self.bm_selected = (self.bm_selected + vis).min(self.bm_count - 1);
                     if self.bm_selected >= self.bm_scroll + vis {
                         self.bm_scroll = self.bm_selected + 1 - vis;
                     }
-                    ctx.mark_dirty(self.bm_list_region());
-                    ctx.mark_dirty(self.bm_status_region());
+                    self.mark_bm_selection_change(ctx, old_selected, old_scroll);
                 }
                 Transition::None
             }
 
             ActionEvent::Press(Action::PrevJump) => {
                 let vis = self.bm_visible_lines();
+                let old_selected = self.bm_selected;
+                let old_scroll = self.bm_scroll;
                 self.bm_selected = self.bm_selected.saturating_sub(vis);
                 if self.bm_selected < self.bm_scroll {
                     self.bm_scroll = self.bm_selected;
                 }
-                ctx.mark_dirty(self.bm_list_region());
-                ctx.mark_dirty(self.bm_status_region());
+                self.mark_bm_selection_change(ctx, old_selected, old_scroll);
                 Transition::None
             }
 

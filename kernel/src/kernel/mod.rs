@@ -42,6 +42,8 @@ pub struct Kernel {
     pub(crate) sd_ok: bool,
     pub(crate) cached_battery_mv: u16,
     pub(crate) partial_refreshes: u32,
+    pub(crate) total_partial_refreshes: u32,
+    pub(crate) total_full_refreshes: u32,
 
     // true when RED RAM is out of sync with BW after a skipped
     // phase3_sync (rapid navigation); next partial uses inv_red
@@ -66,6 +68,8 @@ impl Kernel {
             sd_ok,
             cached_battery_mv: battery_mv,
             partial_refreshes: 0,
+            total_partial_refreshes: 0,
+            total_full_refreshes: 0,
             red_stale: false,
         }
     }
@@ -89,5 +93,6 @@ impl Kernel {
     #[inline]
     pub fn bump_partial_count(&mut self) {
         self.partial_refreshes += 1;
+        self.total_partial_refreshes += 1;
     }
 }

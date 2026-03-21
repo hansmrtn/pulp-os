@@ -7,6 +7,32 @@ use crate::drivers::storage::{self, DirEntry};
 use crate::error::{Error, Result};
 use crate::kernel::wake::uptime_secs;
 
+pub struct ReadCursor<'a> {
+    inner: storage::FileCursor<'a>,
+}
+
+impl ReadCursor<'_> {
+    #[inline]
+    pub fn len(&self) -> Result<u32> {
+        self.inner.len()
+    }
+
+    #[inline]
+    pub fn seek_start(&mut self, offset: u32) -> Result<()> {
+        self.inner.seek_start(offset)
+    }
+
+    #[inline]
+    pub fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+        self.inner.read(buf)
+    }
+
+    #[inline]
+    pub fn read_at(&mut self, offset: u32, buf: &mut [u8]) -> Result<usize> {
+        self.inner.read_at(offset, buf)
+    }
+}
+
 // synchronous API surface for apps
 //
 // borrows the Kernel for the duration of an app lifecycle method;
@@ -52,6 +78,24 @@ impl<'k> KernelHandle<'k> {
                 .map_err(|e: Error| -> &'static str { e.into() })
         };
         f(&mut reader)
+    }
+
+    pub fn with_file_cursor<F, R>(&mut self, name: &str, f: F) -> Result<R>
+    where
+        F: FnOnce(&mut ReadCursor<'_>) -> Result<R>,
+    {
+        let cursor = storage::open_root_file_cursor(&self.kernel.sd, name)?;
+        let mut cursor = ReadCursor { inner: cursor };
+        f(&mut cursor)
+    }
+
+    pub fn with_cache_cursor<F, R>(&mut self, name: &str, f: F) -> Result<R>
+    where
+        F: FnOnce(&mut ReadCursor<'_>) -> Result<R>,
+    {
+        let cursor = storage::open_file_cursor_in_pulp(&self.kernel.sd, name)?;
+        let mut cursor = ReadCursor { inner: cursor };
+        f(&mut cursor)
     }
 
     // storage primitives

@@ -11,6 +11,7 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::fmt::Write;
 
+use embassy_time::Instant;
 use embedded_graphics::mono_font::MonoTextStyle;
 use embedded_graphics::mono_font::ascii::FONT_9X18;
 use embedded_graphics::pixelcolor::BinaryColor;
@@ -114,6 +115,8 @@ pub(super) const POSITION_OVERLAY: Region = Region::new(
 const LOADING_W: u16 = SCREEN_W - 2 * MARGIN - 16;
 const LOADING_H: u16 = 24;
 pub(super) const LOADING_REGION: Region = Region::new(MARGIN, TEXT_Y, LOADING_W, LOADING_H);
+
+const PROGRESS_REGION: Region = Region::new(0, SCREEN_H - 5, SCREEN_W, 5);
 
 pub const QA_FONT_SIZE: u8 = 1;
 pub(super) const QA_PREV_CHAPTER: u8 = 3;
@@ -400,6 +403,8 @@ pub struct ReaderApp {
 
     pub(super) bat_pct: u8,
     pub(super) position_dirty: bool,
+    perf_started: Option<Instant>,
+    perf_label: &'static str,
 }
 
 pub(super) struct NameBuf {
@@ -414,6 +419,20 @@ impl NameBuf {
 }
 
 impl ReaderApp {
+    fn text_region(&self) -> Region {
+        Region::new(0, self.text_y, SCREEN_W, self.text_area_h)
+    }
+
+    fn toc_region(&self) -> Region {
+        self.text_region()
+    }
+
+    fn reader_view_region(&self) -> Region {
+        self.text_region()
+            .union(STATUS_REGION)
+            .union(PROGRESS_REGION)
+    }
+
     pub const fn new() -> Self {
         Self {
             filename: [0u8; 32],
@@ -461,7 +480,30 @@ impl ReaderApp {
 
             bat_pct: 0,
             position_dirty: false,
+            perf_started: None,
+            perf_label: "",
         }
+    }
+
+    fn begin_perf(&mut self, label: &'static str) {
+        self.perf_started = Some(Instant::now());
+        self.perf_label = label;
+    }
+
+    fn finish_perf(&mut self) {
+        if let Some(started) = self.perf_started.take() {
+            log::info!(
+                "perf: {} {}ms",
+                self.perf_label,
+                Instant::now().duration_since(started).as_millis()
+            );
+        }
+        self.perf_label = "";
+    }
+
+    fn clear_perf(&mut self) {
+        self.perf_started = None;
+        self.perf_label = "";
     }
 
     // 0 = XSmall, 1 = Small, 2 = Medium, 3 = Large, 4 = XLarge
@@ -539,6 +581,7 @@ impl ReaderApp {
         match event {
             ActionEvent::Press(Action::Back) => {
                 self.state = State::Ready;
+                self.clear_perf();
                 ctx.mark_dirty(PAGE_REGION);
             }
             ActionEvent::Press(Action::Next) | ActionEvent::Repeat(Action::Next) => {
@@ -554,7 +597,7 @@ impl ReaderApp {
                     if self.epub.toc_selected >= self.epub.toc_scroll + vis {
                         self.epub.toc_scroll = self.epub.toc_selected + 1 - vis;
                     }
-                    ctx.mark_dirty(PAGE_REGION);
+                    ctx.mark_dirty(self.toc_region());
                 }
             }
             ActionEvent::Press(Action::Prev) | ActionEvent::Repeat(Action::Prev) => {
@@ -572,7 +615,7 @@ impl ReaderApp {
                     if self.epub.toc_selected < self.epub.toc_scroll {
                         self.epub.toc_scroll = self.epub.toc_selected;
                     }
-                    ctx.mark_dirty(PAGE_REGION);
+                    ctx.mark_dirty(self.toc_region());
                 }
             }
             ActionEvent::Press(Action::Select) | ActionEvent::Press(Action::NextJump) => {
@@ -587,14 +630,16 @@ impl ReaderApp {
                     self.pg.page = 0;
                     self.goto_last_page = false;
                     self.state = State::NeedIndex;
-                    ctx.mark_dirty(PAGE_REGION);
+                    self.begin_perf("chapter-jump");
+                    ctx.mark_dirty(self.reader_view_region());
                 } else {
                     log::warn!(
                         "toc: entry \"{}\" unresolved (spine_idx=0xFFFF), ignoring",
                         entry.title_str()
                     );
                     self.state = State::Ready;
-                    ctx.mark_dirty(PAGE_REGION);
+                    self.clear_perf();
+                    ctx.mark_dirty(self.toc_region());
                 }
             }
             _ => {}
@@ -606,8 +651,9 @@ impl ReaderApp {
     fn enter_error(&mut self, ctx: &mut AppContext, e: Error) {
         self.error = Some(e);
         self.state = State::Error;
+        self.clear_perf();
         ctx.clear_loading();
-        ctx.mark_dirty(PAGE_REGION);
+        ctx.mark_dirty(LOADING_REGION);
     }
 
     // poll the image work queue for one completed result, handling
@@ -965,6 +1011,7 @@ impl App<AppId> for ReaderApp {
         self.defer_image_decode = true;
         self.goto_last_page = false;
         self.restore_offset = None;
+        self.clear_perf();
 
         self.apply_font_metrics();
 
@@ -991,6 +1038,7 @@ impl App<AppId> for ReaderApp {
         self.show_position = false;
         self.epub.ch_cache = Vec::new();
         self.page_img = None;
+        self.clear_perf();
 
         if self.is_epub {
             self.epub.toc = None;
@@ -1049,6 +1097,9 @@ impl App<AppId> for ReaderApp {
         // so handle it first and fall through to the main match.
         if self.state == State::NeedBookmark {
             self.bookmark_load(&shared.bookmarks);
+            if self.restore_offset.is_some() {
+                self.begin_perf("restore-to-book");
+            }
 
             let _ = k.write_app_data(RECENT_FILE, &self.filename[..self.filename_len]);
 
@@ -1218,6 +1269,7 @@ impl App<AppId> for ReaderApp {
                             Ok(()) => {
                                 self.defer_image_decode = false;
                                 self.state = State::Ready;
+                                self.finish_perf();
                                 ctx.clear_loading();
                                 ctx.mark_dirty(PAGE_REGION);
                             }
@@ -1234,7 +1286,7 @@ impl App<AppId> for ReaderApp {
                 if let Some(target_off) = self.restore_offset.take() {
                     self.pg.page = 0;
                     loop {
-                        match self.load_and_prefetch(k) {
+                        match self.load_for_index_only(k) {
                             Ok(()) => {}
                             Err(e) => {
                                 self.enter_error(ctx, e);
@@ -1250,16 +1302,23 @@ impl App<AppId> for ReaderApp {
                         self.pg.page += 1;
                     }
                     if self.state != State::Error {
-                        self.defer_image_decode = false;
-                        self.state = State::Ready;
-                        ctx.clear_loading();
-                        ctx.mark_dirty(PAGE_REGION);
+                        match self.load_and_prefetch(k) {
+                            Ok(()) => {
+                                self.defer_image_decode = false;
+                                self.state = State::Ready;
+                                self.finish_perf();
+                                ctx.clear_loading();
+                                ctx.mark_dirty(PAGE_REGION);
+                            }
+                            Err(e) => self.enter_error(ctx, e),
+                        }
                     }
                 } else {
                     match self.load_and_prefetch(k) {
                         Ok(()) => {
                             self.defer_image_decode = false;
                             self.state = State::Ready;
+                            self.finish_perf();
                             ctx.clear_loading();
                             ctx.mark_dirty(PAGE_REGION);
                         }
@@ -1326,6 +1385,11 @@ impl App<AppId> for ReaderApp {
                     self.show_position = true;
                 }
                 if self.page_forward() {
+                    self.begin_perf(if self.state == State::NeedIndex {
+                        "chapter-jump"
+                    } else {
+                        "page-turn"
+                    });
                     self.position_dirty = true;
                     ctx.mark_dirty(PAGE_REGION);
                 }
@@ -1336,6 +1400,11 @@ impl App<AppId> for ReaderApp {
                     self.show_position = true;
                 }
                 if self.page_backward() {
+                    self.begin_perf(if self.state == State::NeedIndex {
+                        "chapter-jump"
+                    } else {
+                        "page-turn"
+                    });
                     self.position_dirty = true;
                     ctx.mark_dirty(PAGE_REGION);
                 }
@@ -1366,6 +1435,11 @@ impl App<AppId> for ReaderApp {
                     _ => false,
                 };
                 if moved {
+                    self.begin_perf(if self.state == State::NeedIndex {
+                        "chapter-jump"
+                    } else {
+                        "page-turn"
+                    });
                     self.position_dirty = true;
                     ctx.mark_dirty(PAGE_REGION);
                 }
@@ -1377,6 +1451,7 @@ impl App<AppId> for ReaderApp {
                 if self.state == State::Ready && self.pg.total_pages > 0 {
                     self.pg.page = self.pg.total_pages - 1;
                     self.state = State::NeedPage;
+                    self.begin_perf("chapter-jump");
                     self.position_dirty = true;
                     ctx.set_loading(LOADING_REGION, "Loading page", 90);
                     ctx.mark_dirty(PAGE_REGION);
@@ -1389,6 +1464,7 @@ impl App<AppId> for ReaderApp {
                 if self.state == State::Ready {
                     self.pg.page = 0;
                     self.state = State::NeedPage;
+                    self.begin_perf("chapter-jump");
                     self.position_dirty = true;
                     ctx.set_loading(LOADING_REGION, "Loading page", 90);
                     ctx.mark_dirty(PAGE_REGION);
@@ -1413,6 +1489,7 @@ impl App<AppId> for ReaderApp {
                     self.epub.chapter -= 1;
                     self.goto_last_page = false;
                     self.state = State::NeedIndex;
+                    self.begin_perf("chapter-jump");
                 }
             }
             QA_NEXT_CHAPTER => {
@@ -1420,6 +1497,7 @@ impl App<AppId> for ReaderApp {
                     self.epub.chapter += 1;
                     self.goto_last_page = false;
                     self.state = State::NeedIndex;
+                    self.begin_perf("chapter-jump");
                 }
             }
             QA_TOC => {
@@ -1439,6 +1517,7 @@ impl App<AppId> for ReaderApp {
                         }
                     }
                     self.state = State::ShowToc;
+                    self.clear_perf();
                     ctx.mark_dirty(PAGE_REGION);
                 }
             }
@@ -1456,6 +1535,7 @@ impl App<AppId> for ReaderApp {
         if id == QA_FONT_SIZE {
             self.book_font_size_idx = value;
             self.apply_font_metrics();
+            self.clear_perf();
             if self.state == State::Ready {
                 if self.is_epub && self.epub.chapters_cached {
                     self.state = State::NeedIndex;

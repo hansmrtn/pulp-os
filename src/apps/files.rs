@@ -192,12 +192,17 @@ impl FilesApp {
         )
     }
 
+    fn mark_selection_change(&self, ctx: &mut AppContext, old: usize) {
+        ctx.mark_dirty(self.row_region(old));
+        ctx.mark_dirty(self.row_region(self.selected));
+        ctx.mark_dirty(STATUS_REGION);
+    }
+
     fn move_up(&mut self, ctx: &mut AppContext) {
         if self.selected > 0 {
-            ctx.mark_dirty(self.row_region(self.selected));
+            let old = self.selected;
             self.selected -= 1;
-            ctx.mark_dirty(self.row_region(self.selected));
-            ctx.mark_dirty(STATUS_REGION);
+            self.mark_selection_change(ctx, old);
             self.rebuild_quick_actions();
         } else if self.scroll > 0 {
             self.scroll = self.scroll.saturating_sub(1);
@@ -211,10 +216,9 @@ impl FilesApp {
 
     fn move_down(&mut self, ctx: &mut AppContext) {
         if self.selected + 1 < self.count {
-            ctx.mark_dirty(self.row_region(self.selected));
+            let old = self.selected;
             self.selected += 1;
-            ctx.mark_dirty(self.row_region(self.selected));
-            ctx.mark_dirty(STATUS_REGION);
+            self.mark_selection_change(ctx, old);
             self.rebuild_quick_actions();
         } else if self.scroll + self.count < self.total {
             self.scroll += 1;
@@ -226,13 +230,15 @@ impl FilesApp {
         }
     }
 
-    fn jump_up(&mut self) {
+    fn jump_up(&mut self, ctx: &mut AppContext) {
         if self.scroll > 0 {
             self.scroll = self.scroll.saturating_sub(self.page_size);
             self.selected = 0;
             self.needs_load = true;
-        } else {
+        } else if self.selected != 0 {
+            let old = self.selected;
             self.selected = 0;
+            self.mark_selection_change(ctx, old);
         }
     }
 
@@ -261,14 +267,16 @@ impl FilesApp {
         self.qa_count = n;
     }
 
-    fn jump_down(&mut self) {
+    fn jump_down(&mut self, ctx: &mut AppContext) {
         let remaining = self.total.saturating_sub(self.scroll + self.count);
         if remaining > 0 {
             self.scroll += self.page_size.min(remaining + self.count - 1);
             self.selected = 0;
             self.needs_load = true;
-        } else if self.count > 0 {
+        } else if self.count > 0 && self.selected + 1 != self.count {
+            let old = self.selected;
             self.selected = self.count - 1;
+            self.mark_selection_change(ctx, old);
         }
     }
 }
@@ -441,20 +449,12 @@ impl App<AppId> for FilesApp {
             }
 
             ActionEvent::Press(Action::PrevJump) => {
-                self.jump_up();
-                if !self.needs_load {
-                    ctx.mark_dirty(self.list_region());
-                    ctx.mark_dirty(STATUS_REGION);
-                }
+                self.jump_up(ctx);
                 Transition::None
             }
 
             ActionEvent::Press(Action::NextJump) => {
-                self.jump_down();
-                if !self.needs_load {
-                    ctx.mark_dirty(self.list_region());
-                    ctx.mark_dirty(STATUS_REGION);
-                }
+                self.jump_down(ctx);
                 Transition::None
             }
 
