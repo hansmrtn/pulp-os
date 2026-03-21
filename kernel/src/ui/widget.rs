@@ -21,6 +21,10 @@ impl Region {
         Self { x, y, w, h }
     }
 
+    pub const fn is_empty(self) -> bool {
+        self.w == 0 || self.h == 0
+    }
+
     pub fn to_rect(self) -> Rectangle {
         Rectangle::new(
             Point::new(self.x as i32, self.y as i32),
@@ -61,6 +65,24 @@ impl Region {
             && self.x + self.w > other.x
             && self.y < other.y + other.h
             && self.y + self.h > other.y
+    }
+
+    pub fn contains(self, other: Region) -> bool {
+        self.x <= other.x
+            && self.y <= other.y
+            && self.x + self.w >= other.x + other.w
+            && self.y + self.h >= other.y + other.h
+    }
+
+    pub fn touches_or_intersects(self, other: Region) -> bool {
+        self.x <= other.x + other.w
+            && self.x + self.w >= other.x
+            && self.y <= other.y + other.h
+            && self.y + self.h >= other.y
+    }
+
+    pub fn area(self) -> u32 {
+        self.w as u32 * self.h as u32
     }
 }
 

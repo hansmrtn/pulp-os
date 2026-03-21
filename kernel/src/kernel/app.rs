@@ -89,8 +89,114 @@ pub enum Transition<Id> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Redraw {
     None,
-    Partial(Region),
+    Partial(DirtyRegions),
     Full,
+}
+
+const MAX_DIRTY_REGIONS: usize = 4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirtyRegions {
+    rects: [Region; MAX_DIRTY_REGIONS],
+    count: u8,
+}
+
+impl DirtyRegions {
+    pub const fn new() -> Self {
+        Self {
+            rects: [Region::new(0, 0, 0, 0); MAX_DIRTY_REGIONS],
+            count: 0,
+        }
+    }
+
+    pub const fn from_region(region: Region) -> Self {
+        let mut rects = [Region::new(0, 0, 0, 0); MAX_DIRTY_REGIONS];
+        rects[0] = region;
+        Self { rects, count: 1 }
+    }
+
+    pub fn as_slice(&self) -> &[Region] {
+        &self.rects[..self.count as usize]
+    }
+
+    pub fn union_all(&self) -> Option<Region> {
+        let mut rects = self.as_slice().iter().copied();
+        let mut union = rects.next()?;
+        for region in rects {
+            union = union.union(region);
+        }
+        Some(union)
+    }
+
+    pub fn push(&mut self, mut region: Region) {
+        if region.is_empty() {
+            return;
+        }
+
+        let mut i = 0usize;
+        while i < self.count as usize {
+            let existing = self.rects[i];
+            if existing.contains(region) {
+                return;
+            }
+            if region.contains(existing) || region.touches_or_intersects(existing) {
+                region = region.union(existing);
+                self.remove_at(i);
+                i = 0;
+                continue;
+            }
+            i += 1;
+        }
+
+        if (self.count as usize) < MAX_DIRTY_REGIONS {
+            self.rects[self.count as usize] = region;
+            self.count += 1;
+            return;
+        }
+
+        let mut best_idx = 0usize;
+        let mut best_cost = u32::MAX;
+        for i in 0..MAX_DIRTY_REGIONS {
+            let merged = self.rects[i].union(region);
+            let cost = merged.area() - self.rects[i].area();
+            if cost < best_cost {
+                best_cost = cost;
+                best_idx = i;
+            }
+        }
+
+        self.rects[best_idx] = self.rects[best_idx].union(region);
+        self.compact_overlaps();
+    }
+
+    fn compact_overlaps(&mut self) {
+        let mut i = 0usize;
+        while i < self.count as usize {
+            let mut j = i + 1;
+            while j < self.count as usize {
+                if self.rects[i].touches_or_intersects(self.rects[j]) {
+                    self.rects[i] = self.rects[i].union(self.rects[j]);
+                    self.remove_at(j);
+                } else {
+                    j += 1;
+                }
+            }
+            i += 1;
+        }
+    }
+
+    fn remove_at(&mut self, idx: usize) {
+        let count = self.count as usize;
+        if idx >= count {
+            return;
+        }
+
+        for i in idx + 1..count {
+            self.rects[i - 1] = self.rects[i];
+        }
+        self.count -= 1;
+        self.rects[self.count as usize] = Region::new(0, 0, 0, 0);
+    }
 }
 
 const MSG_BUF_SIZE: usize = 64;
@@ -161,10 +267,15 @@ impl AppContext {
     pub fn request_partial_redraw(&mut self, region: Region) {
         match self.redraw {
             Redraw::Full => {}
-            Redraw::Partial(existing) => {
-                self.redraw = Redraw::Partial(existing.union(region));
+            Redraw::Partial(mut existing) => {
+                existing.push(region);
+                self.redraw = Redraw::Partial(existing);
             }
-            Redraw::None => self.redraw = Redraw::Partial(region),
+            Redraw::None => {
+                let mut dirty = DirtyRegions::new();
+                dirty.push(region);
+                self.redraw = Redraw::Partial(dirty);
+            }
         }
     }
 
@@ -206,7 +317,17 @@ impl AppContext {
     }
 
     pub fn take_redraw(&mut self) -> Redraw {
-        let r = self.redraw;
+        let r = match self.redraw {
+            // immediate UI interactions should land in one physical
+            // partial refresh; otherwise old/new rows and status bits
+            // visibly update in sequence and feel sluggish.
+            Redraw::Partial(regions) if self.immediate => regions
+                .union_all()
+                .map(DirtyRegions::from_region)
+                .map(Redraw::Partial)
+                .unwrap_or(Redraw::None),
+            other => other,
+        };
         self.redraw = Redraw::None;
         self.coalesce_until = None;
         self.immediate = false;

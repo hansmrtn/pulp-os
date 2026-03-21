@@ -257,14 +257,21 @@ impl super::Kernel {
     // the caller should enter sleep
     async fn render<A: AppLayer>(&mut self, app_mgr: &mut A, redraw: Redraw) -> bool {
         let mut sleep_requested = false;
+        let mut promote_to_full = matches!(redraw, Redraw::Full);
 
         'render: {
-            if let Redraw::Partial(r) = redraw {
+            if let Redraw::Partial(regions) = redraw {
                 let ghost_clear_every = app_mgr.ghost_clear_every();
+                promote_to_full = false;
 
-                if self.partial_refreshes < ghost_clear_every {
-                    let r = r.align8();
+                for (idx, region) in regions.as_slice().iter().copied().enumerate() {
+                    if self.partial_refreshes >= ghost_clear_every {
+                        info!("display: promoted partial to full (ghosting clear)");
+                        promote_to_full = true;
+                        break;
+                    }
 
+                    let r = region.align8();
                     let rs = {
                         let draw = |s: &mut StripBuffer| app_mgr.draw(s);
                         if self.red_stale {
@@ -293,15 +300,14 @@ impl super::Kernel {
                     if let Some(rs) = rs {
                         self.epd.partial_start_du(&rs);
                         let (deferred, sleep) = self.busy_wait_with_background(app_mgr).await;
-                        sleep_requested = sleep;
+                        sleep_requested |= sleep;
 
-                        // skip phase 3 when content changed mid-DU or
-                        // a deferred transition is queued (the screen
-                        // will be redrawn immediately after); the next
-                        // partial will use inv_red to compensate for
-                        // the desynchronised RED RAM
                         if app_mgr.has_redraw() || deferred.is_some() {
-                            app_mgr.ctx_mut().mark_dirty(r);
+                            let ctx = app_mgr.ctx_mut();
+                            ctx.mark_dirty(r);
+                            for rem in &regions.as_slice()[idx + 1..] {
+                                ctx.mark_dirty(*rem);
+                            }
                             self.red_stale = true;
                             self.partial_refreshes += 1;
                         } else {
@@ -318,19 +324,27 @@ impl super::Kernel {
                             app_mgr.apply_transition(transition, &mut self.handle());
                         }
 
-                        break 'render;
+                        if app_mgr.has_redraw() || deferred.is_some() {
+                            break 'render;
+                        }
+
+                        continue;
                     }
 
                     if !self.epd.needs_initial_refresh() {
                         break 'render;
                     }
                     info!("display: partial failed (initial refresh), promoting to full");
-                } else {
-                    info!("display: promoted partial to full (ghosting clear)");
+                    promote_to_full = true;
+                    break;
+                }
+
+                if !promote_to_full {
+                    break 'render;
                 }
             }
 
-            if matches!(redraw, Redraw::Full | Redraw::Partial(_)) {
+            if promote_to_full {
                 self.epd.power_off_async().await;
 
                 self.log_stats();
