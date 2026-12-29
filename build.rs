@@ -319,12 +319,16 @@ fn find_ttf(dir: &Path, keywords: &[&str]) -> Option<PathBuf> {
     None
 }
 
-fn generate_bitmap_fonts() {
+pub fn generate_bitmap_fonts() {
     let out_dir = std::env::var("OUT_DIR").unwrap();
     let dest = Path::new(&out_dir).join("font_data.rs");
     let mut out = fs::File::create(&dest).unwrap();
 
-    let font_dir = Path::new("assets/fonts");
+    let font_dir = if Path::new("assets/fonts").exists() {
+        Path::new("assets/fonts")
+    } else {
+        Path::new("../assets/fonts")
+    };
 
     // discover TTFs and classify by style
     let regular = find_ttf(font_dir, &["Regular"]);

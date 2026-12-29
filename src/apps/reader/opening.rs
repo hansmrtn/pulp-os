@@ -144,22 +144,34 @@ impl OpeningFeedback {
             let cx = (480 - image.width as i32) / 2;
             let cy = 200 + (COVER_H as i32 - image.height as i32) / 2;
             let inverted = strip.is_inverted();
-            if inverted {
-                touch_ui::fill(
-                    strip,
-                    Region::new(cx as u16, cy as u16, image.width, image.height),
+            if image.is_2bpp {
+                strip.blit_2bpp(
+                    &image.data,
+                    image.width as usize,
+                    image.height as usize,
+                    image.stride,
+                    cx,
+                    cy,
+                    inverted,
+                );
+            } else {
+                if inverted {
+                    touch_ui::fill(
+                        strip,
+                        Region::new(cx as u16, cy as u16, image.width, image.height),
+                    );
+                }
+                strip.blit_1bpp(
+                    &image.data,
+                    0,
+                    image.width as usize,
+                    image.height as usize,
+                    image.stride,
+                    cx,
+                    cy,
+                    !inverted,
                 );
             }
-            strip.blit_1bpp(
-                &image.data,
-                0,
-                image.width as usize,
-                image.height as usize,
-                image.stride,
-                cx,
-                cy,
-                !inverted,
-            );
             touch_ui::loading_box(strip, Region::new(90, 608, 300, 44), message, self.spinner);
         } else {
             touch_ui::paragraph_aligned(
@@ -194,17 +206,37 @@ fn cover_preview(image: &DecodedImage) -> Option<DecodedImage> {
     } else {
         ((w * COVER_H as u32 / h).max(1), COVER_H as u32)
     };
-    let stride = (width as usize).div_ceil(8);
+    let stride = if image.is_2bpp {
+        (width as usize).div_ceil(4)
+    } else {
+        (width as usize).div_ceil(8)
+    };
     let len = stride * height as usize;
     let mut data = Vec::new();
     data.try_reserve_exact(len).ok()?;
     data.resize(len, 0);
-    for y in 0..height as usize {
-        let source_y = y * h as usize / height as usize;
-        for x in 0..width as usize {
-            let source_x = x * w as usize / width as usize;
-            if image.data[source_y * image.stride + source_x / 8] & (0x80 >> (source_x % 8)) != 0 {
-                data[y * stride + x / 8] |= 0x80 >> (x % 8);
+    if image.is_2bpp {
+        for y in 0..height as usize {
+            let source_y = y * h as usize / height as usize;
+            let src_row = source_y * image.stride;
+            let dst_row = y * stride;
+            for x in 0..width as usize {
+                let source_x = x * w as usize / width as usize;
+                let level =
+                    (image.data[src_row + (source_x >> 2)] >> (6 - ((source_x & 3) * 2))) & 3;
+                data[dst_row + (x >> 2)] |= level << (6 - ((x & 3) * 2));
+            }
+        }
+    } else {
+        for y in 0..height as usize {
+            let source_y = y * h as usize / height as usize;
+            for x in 0..width as usize {
+                let source_x = x * w as usize / width as usize;
+                if image.data[source_y * image.stride + source_x / 8] & (0x80 >> (source_x % 8))
+                    != 0
+                {
+                    data[y * stride + x / 8] |= 0x80 >> (x % 8);
+                }
             }
         }
     }
@@ -213,6 +245,7 @@ fn cover_preview(image: &DecodedImage) -> Option<DecodedImage> {
         height: height as u16,
         stride,
         data,
+        is_2bpp: image.is_2bpp,
     })
 }
 
@@ -228,11 +261,13 @@ impl ReaderApp {
     pub(super) fn accept_opening_cover(&mut self, path_hash: u32, image: &DecodedImage) {
         if self.opening.cover_hash == Some(path_hash) {
             self.opening.cover_pending = false;
+            let preview_bytes = if image.is_2bpp {
+                (COVER_W as usize).div_ceil(4) * COVER_H as usize
+            } else {
+                (COVER_W as usize).div_ceil(8) * COVER_H as usize
+            };
             if self.opening.preview_valid
-                && resource::heap_admission(
-                    (COVER_W as usize).div_ceil(8) * COVER_H as usize,
-                    "opening cover",
-                )
+                && resource::heap_admission(preview_bytes, "opening cover")
             {
                 self.opening.cover = cover_preview(image);
                 self.opening.card_dirty = true;
@@ -360,6 +395,7 @@ mod tests {
             height: 1,
             stride: 1,
             data: Vec::from([0x80]),
+            is_2bpp: false,
         };
         let mut feedback = OpeningFeedback::new();
         feedback.start(false);
@@ -393,6 +429,7 @@ mod tests {
             height: 720,
             stride: 60,
             data,
+            is_2bpp: false,
         };
         let preview = cover_preview(&image).unwrap();
         assert_eq!((preview.width, preview.height), (240, 360));

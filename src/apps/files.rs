@@ -633,6 +633,20 @@ impl App<AppId> for FilesApp {
     fn draw(&self, strip: &mut StripBuffer) {
         self.draw_list(strip);
     }
+
+    fn has_background_work(&self) -> bool {
+        let pending_delete = {
+            #[cfg(feature = "picco")]
+            {
+                self.pending_delete_file || self.pending_delete_cache
+            }
+            #[cfg(feature = "x4")]
+            {
+                false
+            }
+        };
+        pending_delete || self.needs_load || self.cover_scan_idx < self.count || self.title_scanning
+    }
 }
 
 impl FilesApp {

@@ -43,6 +43,7 @@ pub struct Kernel {
     pub(crate) partial_refreshes: u32,
     pub(crate) total_partial_refreshes: u32,
     pub(crate) total_full_refreshes: u32,
+    pub(crate) loop_wakes: u32,
     #[cfg(feature = "picco")]
     pub(crate) input_started: Option<embassy_time::Instant>,
 
@@ -74,6 +75,7 @@ impl Kernel {
             partial_refreshes: 0,
             total_partial_refreshes: 0,
             total_full_refreshes: 0,
+            loop_wakes: 0,
             #[cfg(feature = "picco")]
             input_started: None,
             red_stale: false,

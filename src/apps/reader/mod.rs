@@ -1,9 +1,12 @@
 mod epubs;
 pub(in crate::apps) mod images;
+mod layout;
 pub(in crate::apps) mod marks;
 #[cfg(feature = "picco")]
 mod opening;
 mod paging;
+
+use layout::{DEFAULT_IMG_H, INDENT_PX, LineSpan};
 
 pub use pulp_kernel::util::decode_utf8_char;
 
@@ -100,15 +103,8 @@ pub(super) const TEXT_AREA_H: u16 = READER_BOTTOM - TEXT_Y - 8;
 
 pub(super) const EOCD_TAIL: usize = 512;
 
-pub(super) const INDENT_PX: u32 = 24;
-
 // max inline images tracked per page buffer for dimension pre-scan
 pub(super) const MAX_IMAGES_PER_PAGE: usize = 8;
-
-// default image height budget (half text area) used when actual
-// dimensions are unavailable (e.g. uncached deflated images, or
-// while indexing a whole chapter)
-pub(super) const DEFAULT_IMG_H: u16 = 350;
 
 // inline images are capped at this fraction of the text area height.
 // keeps illustrations proportional to surrounding text, similar to
@@ -296,69 +292,19 @@ pub(super) enum BgCacheState {
     WaitImage,
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct LineSpan {
-    pub(super) start: u16,
-    pub(super) len: u16,
-    pub(super) flags: u8,
-    pub(super) indent: u8,
-}
-
-impl LineSpan {
-    pub(super) const EMPTY: Self = Self {
-        start: 0,
-        len: 0,
-        flags: 0,
-        indent: 0,
-    };
-
-    pub(super) const FLAG_BOLD: u8 = 1 << 0;
-    pub(super) const FLAG_ITALIC: u8 = 1 << 1;
-    pub(super) const FLAG_HEADING: u8 = 1 << 2;
-    pub(super) const FLAG_IMAGE: u8 = 1 << 3;
-
-    #[inline]
-    pub(super) fn is_image(&self) -> bool {
-        self.flags & Self::FLAG_IMAGE != 0
-    }
-
-    #[inline]
-    pub(super) fn is_image_origin(&self) -> bool {
-        self.is_image() && self.len > 0
-    }
-
-    pub(super) fn style_from_flags(flags: u8) -> fonts::Style {
-        if flags & Self::FLAG_HEADING != 0 {
-            fonts::Style::Heading
-        } else if flags & Self::FLAG_BOLD != 0 {
-            fonts::Style::Bold
-        } else if flags & Self::FLAG_ITALIC != 0 {
-            fonts::Style::Italic
-        } else {
-            fonts::Style::Regular
-        }
-    }
-
-    pub(super) fn pack_flags(bold: bool, italic: bool, heading: bool) -> u8 {
-        (bold as u8) | ((italic as u8) << 1) | ((heading as u8) << 2)
-    }
-}
-
 // page index, content buffer, and read-ahead state
-pub(super) struct PageState {
-    pub(super) offsets: Vec<u32>,
-    pub(super) fully_indexed: bool,
-    pub(super) index_limited: bool,
-
-    pub(super) page: usize,
-    pub(super) buf: [u8; PAGE_BUF],
-    pub(super) buf_len: usize,
-    pub(super) lines: [LineSpan; LINES_PER_PAGE],
-    pub(super) line_count: usize,
-
-    pub(super) prefetch: Vec<u8>,
-    pub(super) prefetch_len: usize,
-    pub(super) prefetch_page: usize,
+struct PageState {
+    offsets: Vec<u32>,
+    fully_indexed: bool,
+    index_limited: bool,
+    page: usize,
+    buf: [u8; PAGE_BUF],
+    buf_len: usize,
+    lines: [LineSpan; LINES_PER_PAGE],
+    line_count: usize,
+    prefetch: Vec<u8>,
+    prefetch_len: usize,
+    prefetch_page: usize,
 }
 
 impl PageState {
@@ -537,7 +483,7 @@ pub struct ReaderApp {
     pub(super) title_len: u8,
     pub(super) file_size: u32,
 
-    pub(super) pg: PageState,
+    pg: PageState,
     pub(super) epub: EpubState,
 
     pub(super) state: State,
@@ -1502,6 +1448,53 @@ pub(super) fn extract_zip_entry(
     })
 }
 
+fn blit_decoded_image(
+    strip: &mut StripBuffer,
+    img: &DecodedImage,
+    blit_h: usize,
+    img_x: i32,
+    img_y: i32,
+) {
+    if blit_h == 0 || img.width == 0 {
+        return;
+    }
+    let preserve = strip.is_inverted() && img.width >= 96 && blit_h >= 48;
+    #[cfg(feature = "picco")]
+    if img.is_2bpp {
+        strip.blit_2bpp(
+            &img.data,
+            img.width as usize,
+            blit_h,
+            img.stride,
+            img_x,
+            img_y,
+            preserve,
+        );
+        return;
+    }
+    if preserve {
+        crate::apps::widgets::touch_ui::fill(
+            strip,
+            Region::new(
+                img_x.max(0) as u16,
+                img_y.max(0) as u16,
+                img.width,
+                blit_h as u16,
+            ),
+        );
+    }
+    strip.blit_1bpp(
+        &img.data,
+        0,
+        img.width as usize,
+        blit_h,
+        img.stride,
+        img_x,
+        img_y,
+        !preserve,
+    );
+}
+
 fn draw_chrome_text(
     strip: &mut StripBuffer,
     region: Region,
@@ -2155,6 +2148,14 @@ impl App<AppId> for ReaderApp {
         self.has_bg_work()
     }
 
+    fn has_background_work(&self) -> bool {
+        ((!self.marks_loaded || self.marks_dirty) && self.filename_len > 0)
+            || (self.position_dirty && self.state == State::Ready)
+            || !matches!(self.state, State::Ready | State::ShowToc | State::Error)
+            || self.image_refresh_pending
+            || self.has_bg_work()
+    }
+
     fn background_suspended(&mut self, _shared: &mut AppServices, k: &mut KernelHandle<'_>) {
         self.bg_work_tick(k);
     }
@@ -2533,20 +2534,7 @@ impl App<AppId> for ReaderApp {
                         img.height,
                     );
                     if img_region.intersects(window) {
-                        let preserve = strip.is_inverted() && img.width >= 96 && img.height >= 48;
-                        if preserve {
-                            crate::apps::widgets::touch_ui::fill(strip, img_region);
-                        }
-                        strip.blit_1bpp(
-                            &img.data,
-                            0,
-                            img.width as usize,
-                            img.height as usize,
-                            img.stride,
-                            img_x,
-                            img_y,
-                            !preserve,
-                        );
+                        blit_decoded_image(strip, img, img.height as usize, img_x, img_y);
                     }
                 }
             } else {
@@ -2592,30 +2580,7 @@ impl App<AppId> for ReaderApp {
 
                                 // center vertically within reserved lines
                                 let y_offset = ((reserved_h - blit_h as i32) / 2).max(0);
-
-                                let preserve =
-                                    strip.is_inverted() && img.width >= 96 && blit_h >= 48;
-                                if preserve {
-                                    crate::apps::widgets::touch_ui::fill(
-                                        strip,
-                                        Region::new(
-                                            img_x.max(0) as u16,
-                                            (y_top + y_offset).max(0) as u16,
-                                            img.width,
-                                            blit_h as u16,
-                                        ),
-                                    );
-                                }
-                                strip.blit_1bpp(
-                                    &img.data,
-                                    0,
-                                    img.width as usize,
-                                    blit_h,
-                                    img.stride,
-                                    img_x,
-                                    y_top + y_offset,
-                                    !preserve,
-                                );
+                                blit_decoded_image(strip, img, blit_h, img_x, y_top + y_offset);
                             } else {
                                 let baseline = y_top + ascent;
                                 fs.draw_str(
@@ -2639,11 +2604,19 @@ impl App<AppId> for ReaderApp {
                     let x_indent = INDENT_PX as i32 * span.indent as i32;
 
                     let line = &self.pg.buf[start..end];
+                    let avail_w = (self.text_w as i32 - x_indent).max(0);
+                    let (justify_slack, justify_spaces) = if span.is_justified() {
+                        layout::measure_justify_line(line, span.flags, fs, avail_w)
+                    } else {
+                        (0, 0)
+                    };
                     let mut cx = self.text_margin as i32 + x_indent;
                     let mut bold = span.flags & LineSpan::FLAG_BOLD != 0;
                     let mut italic = span.flags & LineSpan::FLAG_ITALIC != 0;
                     let mut heading = span.flags & LineSpan::FLAG_HEADING != 0;
                     let mut sty = LineSpan::style_from_flags(span.flags);
+                    let mut seen_non_space = false;
+                    let mut space_idx = 0usize;
                     let mut j = 0usize;
                     while j < line.len() {
                         let b = line[j];
@@ -2665,7 +2638,23 @@ impl App<AppId> for ReaderApp {
                         }
                         if b >= 0xC0 {
                             let (ch, seq_len) = decode_utf8_char(line, j);
+                            if ch == '\u{00AD}' {
+                                j += seq_len;
+                                continue;
+                            }
                             cx += fs.draw_char(strip, ch, sty, cx, baseline) as i32;
+                            if layout::is_wrap_space(ch) {
+                                if seen_non_space && space_idx < justify_spaces {
+                                    cx += layout::justify_extra(
+                                        justify_slack,
+                                        justify_spaces,
+                                        space_idx,
+                                    );
+                                    space_idx += 1;
+                                }
+                            } else {
+                                seen_non_space = true;
+                            }
                             j += seq_len;
                             continue;
                         }
@@ -2680,6 +2669,15 @@ impl App<AppId> for ReaderApp {
                             continue; // control char
                         }
                         cx += fs.draw_char(strip, b as char, sty, cx, baseline) as i32;
+                        if b == b' ' {
+                            if seen_non_space && space_idx < justify_spaces {
+                                cx +=
+                                    layout::justify_extra(justify_slack, justify_spaces, space_idx);
+                                space_idx += 1;
+                            }
+                        } else {
+                            seen_non_space = true;
+                        }
                         j += 1;
                     }
                 }

@@ -15,7 +15,7 @@
 // idle current from ~150 uA to ~10 uA
 
 use embassy_futures::select::{Either, Either3, select, select3};
-use embassy_time::{Duration, Instant, Ticker, Timer};
+use embassy_time::{Duration, Instant, Timer};
 use log::info;
 
 use super::app::{AppLayer, Redraw, Transition};
@@ -193,13 +193,10 @@ impl super::Kernel {
 
     // event-driven main loop; never returns
     //
-    // two genuine async suspension points in steady state:
-    //   1. select(INPUT_EVENTS.receive(), work_ticker.next())
-    //   2. EPD busy pin wait inside render()
-    // everything between them is synchronous function calls
+    // sleeps purely on input, housekeeping signals, and real deadlines
+    // (coalesce / warm-rail timeout) when idle; only ticks at TICK_MS while
+    // active multi-step background work is running.
     pub async fn run<A: AppLayer>(&mut self, app_mgr: &mut A) -> ! {
-        let mut work_ticker = Ticker::every(Duration::from_millis(timing::TICK_MS));
-
         loop {
             if app_mgr.needs_special_mode() {
                 if self.handle_special_mode(app_mgr).await {
@@ -208,11 +205,43 @@ impl super::Kernel {
                 continue;
             }
 
-            // async point 1: wait for input or tick
-            let hw_event = match select(tasks::next_input(), work_ticker.next()).await {
-                Either::First(ev) => Some(ev),
-                Either::Second(_) => None,
+            let hw_event = if app_mgr.ctx_mut().render_ready() {
+                tasks::try_next_input()
+            } else if app_mgr.has_background_work() {
+                match select(
+                    tasks::next_input(),
+                    Timer::after(Duration::from_millis(timing::TICK_MS)),
+                )
+                .await
+                {
+                    Either::First(ev) => Some(ev),
+                    Either::Second(()) => None,
+                }
+            } else {
+                #[allow(unused_mut)]
+                let mut deadline = app_mgr.ctx_mut().redraw_deadline();
+                #[cfg(feature = "picco")]
+                if let Some(rails_at) = self.epd.rails_deadline() {
+                    deadline = Some(deadline.map_or(rails_at, |d| d.min(rails_at)));
+                }
+                let wait_deadline = async {
+                    match deadline {
+                        Some(at) => Timer::at(at).await,
+                        None => core::future::pending::<()>().await,
+                    }
+                };
+                match select3(
+                    tasks::next_input(),
+                    tasks::WAKE_SCHEDULER.wait(),
+                    wait_deadline,
+                )
+                .await
+                {
+                    Either3::First(ev) => Some(ev),
+                    Either3::Second(()) | Either3::Third(()) => None,
+                }
             };
+            self.loop_wakes = self.loop_wakes.saturating_add(1);
 
             if let Some(ev) = hw_event {
                 if matches!(ev, Event::LongPress(_)) {
@@ -894,7 +923,7 @@ impl super::Kernel {
         let hrs = uptime / 3600;
 
         info!(
-            "stats: heap {}/{}K peak {}K | stack free {}K hwm {}K | bat {:?}% {}.{:02}V {:?} | up {}:{:02} | SD:{} | rf p:{} f:{}",
+            "stats: heap {}/{}K peak {}K | stack free {}K hwm {}K | bat {:?}% {}.{:02}V {:?} | up {}:{:02} | SD:{} | rf p:{} f:{} | wakes:{}",
             stats.current_usage / 1024,
             stats.size / 1024,
             stats.max_usage / 1024,
@@ -909,6 +938,7 @@ impl super::Kernel {
             if self.sd_ok { "ok" } else { "--" },
             self.total_partial_refreshes,
             self.total_full_refreshes,
+            self.loop_wakes,
         );
     }
 }

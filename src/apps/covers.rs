@@ -28,7 +28,7 @@ pub const HOME_H: u16 = caps::HOME_COVER_H;
 pub const ROW_W: u16 = 44;
 pub const ROW_H: u16 = 56;
 
-const COVER_FILE: &str = "COVER8.BIN";
+const COVER_FILE: &str = "COVER9.BIN";
 const HEADER_SIZE: usize = 8;
 const FLAG_2BPP: u16 = 0x8000;
 const MAX_CD_SIZE: usize = caps::COVER_MAX_CD;
@@ -252,14 +252,30 @@ pub fn scale_cover(image: &CoverImage, max_w: u16, max_h: u16) -> Option<CoverIm
     })
 }
 
-fn convert_decoded(image: &DecodedImage, max_w: u16, max_h: u16) -> Option<CoverImage> {
+fn convert_decoded(image: DecodedImage, max_w: u16, max_h: u16) -> Option<CoverImage> {
     let (w, h) = (image.width as u32, image.height as u32);
     if w == 0 || h == 0 || image.data.len() < image.stride.checked_mul(h as usize)? {
         return None;
     }
+    // When already decoded directly from 8-bit luma to 2-bpp 4-gray, avoid the
+    // lossy 1-bit tent-filter round-trip: use directly if it already fits, or
+    // area-average in native 4-gray space.
+    if image.is_2bpp {
+        let cover = CoverImage {
+            width: image.width,
+            height: image.height,
+            stride: image.stride,
+            is_2bpp: true,
+            data: image.data,
+        };
+        if cover.width <= max_w && cover.height <= max_h {
+            return Some(cover);
+        }
+        return scale_cover(&cover, max_w, max_h);
+    }
     let (width, height) = fit_dimensions(w, h, max_w, max_h);
     build_cover_from_sample(width, height, caps::HAS_GRAY_AA, |x, y| {
-        sample_darkness_1bpp(image, x, y, width, height)
+        sample_darkness_1bpp(&image, x, y, width, height)
     })
 }
 
@@ -543,6 +559,7 @@ fn extract_cover(k: &mut KernelHandle<'_>, epub_name: &str, file_size: u32) -> O
         entry.uncomp_size
     );
     drop(zip);
+    let started = embassy_time::Instant::now();
     let decoded = match decode_image_streaming(
         k,
         epub_name,
@@ -556,13 +573,16 @@ fn extract_cover(k: &mut KernelHandle<'_>, epub_name: &str, file_size: u32) -> O
             return None;
         }
     };
-    let fitted = convert_decoded(&decoded, HOME_W, HOME_H)?;
+    let fitted = convert_decoded(decoded, HOME_W, HOME_H)?;
     log::info!(
-        "cover: {}: ready {}x{} ({}bpp)",
+        "cover: {}: ready {}x{} ({}bpp) in {}ms",
         epub_name,
         fitted.width,
         fitted.height,
-        if fitted.is_2bpp { 2 } else { 1 }
+        if fitted.is_2bpp { 2 } else { 1 },
+        embassy_time::Instant::now()
+            .duration_since(started)
+            .as_millis(),
     );
     Some(fitted)
 }
@@ -652,8 +672,9 @@ mod tests {
             height: 144,
             stride: 12,
             data,
+            is_2bpp: false,
         };
-        let cover = convert_decoded(&img, HOME_W, HOME_H).unwrap();
+        let cover = convert_decoded(img, HOME_W, HOME_H).unwrap();
         assert_eq!(cover.is_2bpp, caps::HAS_GRAY_AA);
         let small = scale_cover(&cover, ROW_W, ROW_H).unwrap();
         assert!(small.width <= ROW_W && small.height <= ROW_H);

@@ -700,6 +700,14 @@ impl App<AppId> for SettingsApp {
         self.draw_list(strip);
     }
 
+    fn has_background_work(&self) -> bool {
+        self.wifi_save_pending
+            || matches!(
+                self.rescan,
+                RescanState::Start | RescanState::Scanning { .. }
+            )
+    }
+
     #[cfg(feature = "picco")]
     fn on_touch(
         &mut self,

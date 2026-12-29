@@ -20,12 +20,13 @@ use embassy_sync::channel::Channel;
 
 use super::resource;
 
-// 1-bit decoded image
+// 1-bit or 2-bit (4-gray) decoded image
 pub struct DecodedImage {
     pub width: u16,
     pub height: u16,
     pub data: Vec<u8>,
     pub stride: usize,
+    pub is_2bpp: bool,
 }
 
 impl core::fmt::Debug for DecodedImage {
@@ -35,6 +36,7 @@ impl core::fmt::Debug for DecodedImage {
             .field("height", &self.height)
             .field("data_len", &self.data.len())
             .field("stride", &self.stride)
+            .field("is_2bpp", &self.is_2bpp)
             .finish()
     }
 }
@@ -176,7 +178,12 @@ pub fn can_submit() -> bool {
 
 #[inline]
 pub fn decoded_image_bytes(max_w: u16, max_h: u16) -> usize {
-    ((max_w as usize).saturating_add(7) / 8).saturating_mul(max_h as usize)
+    let row = if crate::board::caps::HAS_GRAY_AA {
+        (max_w as usize).saturating_add(3) / 4
+    } else {
+        (max_w as usize).saturating_add(7) / 8
+    };
+    row.saturating_mul(max_h as usize)
 }
 
 // Check the whole worker peak before extracting a ZIP entry.  Extraction
@@ -309,6 +316,7 @@ pub async fn worker_task() -> ! {
                         outcome,
                     })
                     .await;
+                super::tasks::wake_scheduler();
             }
         }
     }

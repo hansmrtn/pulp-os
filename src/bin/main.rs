@@ -166,12 +166,17 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
     // register the image decoder so the kernel's worker task can
     // decode book images without depending on smol-epub directly
     work_queue::register_image_decoder(|data, max_w, max_h| {
-        let raw = smol_epub::decode_image_fit(data, max_w, max_h);
+        let raw = if pulp_os::board::caps::HAS_GRAY_AA {
+            smol_epub::decode_image_fit_2bpp(data, max_w, max_h)
+        } else {
+            smol_epub::decode_image_fit(data, max_w, max_h)
+        };
         raw.map(|img| work_queue::DecodedImage {
             width: img.width,
             height: img.height,
             data: img.data,
             stride: img.stride,
+            is_2bpp: img.is_2bpp,
         })
     });
 

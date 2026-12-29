@@ -19,6 +19,15 @@ pub fn request_hold_reset() {
     RESET_HOLD.signal(());
 }
 
+// Wake the main scheduler loop when a non-input event (battery, clock,
+// housekeeping, idle sleep, or background worker result) is ready.
+pub static WAKE_SCHEDULER: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+
+#[inline]
+pub fn wake_scheduler() {
+    WAKE_SCHEDULER.signal(());
+}
+
 pub static BATTERY: Signal<CriticalSectionRawMutex, Reading> = Signal::new();
 #[cfg(feature = "picco")]
 pub static PREPARE_INPUT_SLEEP: Signal<CriticalSectionRawMutex, ()> = Signal::new();
@@ -66,6 +75,7 @@ pub async fn input_task(mut input: InputDriver) -> ! {
         if let Some(utc) = SET_CLOCK_UTC.try_take() {
             input.write_clock_utc(utc);
             CLOCK_UTC.signal(Some(utc));
+            wake_scheduler();
         }
 
         #[cfg(feature = "picco")]
@@ -91,6 +101,7 @@ pub async fn input_task(mut input: InputDriver) -> ! {
             let reading = input.read_battery();
             BATTERY.signal(reading);
             CLOCK_UTC.signal(input.read_clock_utc());
+            wake_scheduler();
             let secs = if reading.is_empty() {
                 timing::BATTERY_LOW_INTERVAL_SECS
             } else {
@@ -129,6 +140,7 @@ pub async fn housekeeping_task() -> ! {
             Either3::Second(_) => SD_CHECK_DUE.signal(()),
             Either3::Third(_) => BOOKMARK_FLUSH_DUE.signal(()),
         }
+        wake_scheduler();
     }
 }
 
@@ -161,6 +173,7 @@ pub async fn idle_timeout_task() -> ! {
             Either3::Second(minutes) => timeout_mins = minutes,
             Either3::Third(()) => {
                 IDLE_SLEEP_DUE.signal(());
+                wake_scheduler();
                 last_activity = Instant::now();
             }
         }

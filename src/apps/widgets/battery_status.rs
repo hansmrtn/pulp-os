@@ -100,12 +100,23 @@ mod tests {
 
     #[test]
     fn says_what_is_wrong_instead_of_showing_a_made_up_percentage() {
+        const MID_MV: u16 = if cfg!(feature = "picco") { 3876 } else { 3870 };
+        const LOW_LABEL: &str = if cfg!(feature = "picco") {
+            "Low battery 7%"
+        } else {
+            "Low battery 10%"
+        };
+        const CHARGE_LABEL: &str = if cfg!(feature = "picco") {
+            "Charging 7%"
+        } else {
+            "Charging 10%"
+        };
         let mut status = BatteryStatus::default();
         for (reading, label) in [
-            (at(3876, ChargeState::OnBattery), "60%"),
-            (at(3600, ChargeState::OnBattery), "Low battery 7%"),
-            (at(3600, ChargeState::Charging), "Charging 7%"),
-            (at(3876, ChargeState::Idle), "Not charging 60%"),
+            (at(MID_MV, ChargeState::OnBattery), "60%"),
+            (at(3600, ChargeState::OnBattery), LOW_LABEL),
+            (at(3600, ChargeState::Charging), CHARGE_LABEL),
+            (at(MID_MV, ChargeState::Idle), "Not charging 60%"),
             // both taken from a device whose battery had failed
             (at(4196, ChargeState::BatteryFault), "Battery fault"),
             (at(2206, ChargeState::Idle), "Battery not detected"),

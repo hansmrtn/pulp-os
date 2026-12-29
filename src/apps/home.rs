@@ -696,6 +696,12 @@ impl App<AppId> for HomeApp {
             HomeState::ShowBookmarks => self.draw_bookmarks(strip),
         }
     }
+
+    fn has_background_work(&self) -> bool {
+        self.needs_load_recent
+            || (self.needs_load_cover && self.has_recent())
+            || self.needs_load_bookmarks
+    }
 }
 
 impl HomeApp {

@@ -1080,6 +1080,26 @@ impl AppLayer for AppManager {
         AppManager::run_background(self, k).await;
     }
 
+    fn has_background_work(&self) -> bool {
+        if self.controls_save_pending {
+            return true;
+        }
+        #[cfg(feature = "picco")]
+        if self.opening_from_home {
+            return true;
+        }
+        let active = self.launcher.active();
+        if active != AppId::Upload && with_app_ref!(active, self, |app| app.has_background_work()) {
+            return true;
+        }
+        for &id in &[AppId::Home, AppId::Files, AppId::Reader, AppId::Settings] {
+            if id != active && with_app_ref!(id, self, |app| app.has_background_when_suspended()) {
+                return true;
+            }
+        }
+        false
+    }
+
     fn draw(&self, strip: &mut StripBuffer) {
         AppManager::draw(self, strip);
     }

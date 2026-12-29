@@ -78,6 +78,10 @@ pub trait App<Id> {
     ) {
     }
 
+    fn has_background_work(&self) -> bool {
+        false
+    }
+
     fn save_state(&self, _shared: &mut AppServices) {}
 
     fn has_background_when_suspended(&self) -> bool {

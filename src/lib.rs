@@ -8,6 +8,7 @@ pub use pulp_kernel::board;
 pub use pulp_kernel::drivers;
 pub use pulp_kernel::error;
 pub use pulp_kernel::kernel;
+pub use pulp_kernel::util;
 
 pub mod apps;
 pub mod fonts;

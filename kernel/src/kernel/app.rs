@@ -277,6 +277,14 @@ impl AppContext {
         }
     }
 
+    // earliest time a coalesced redraw will become ready
+    pub fn redraw_deadline(&self) -> Option<Instant> {
+        match self.redraw {
+            Redraw::Partial(_) if !self.immediate => self.coalesce_until,
+            _ => None,
+        }
+    }
+
     pub fn take_redraw(&mut self) -> Redraw {
         let r = match self.redraw {
             // immediate UI interactions should land in one physical
@@ -509,6 +517,12 @@ pub trait AppLayer {
 
     // background work (SD I/O, caching); async for epub streaming
     async fn run_background(&mut self, k: &mut KernelHandle<'_>);
+
+    // true when run_background() has multi-step work to pump on the next tick;
+    // when false, the scheduler sleeps until the next input, signal, or timer
+    fn has_background_work(&self) -> bool {
+        false
+    }
 
     // rendering
     fn draw(&self, strip: &mut StripBuffer);

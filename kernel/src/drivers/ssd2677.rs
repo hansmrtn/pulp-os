@@ -271,6 +271,20 @@ where
         self.powered && Instant::now() >= self.rails_until
     }
 
+    // Embassy deadline when warm rails should be powered off, if any.
+    pub fn rails_deadline(&self) -> Option<embassy_time::Instant> {
+        if !self.powered {
+            return None;
+        }
+        let now = Instant::now();
+        let rem_ms = if now >= self.rails_until {
+            0
+        } else {
+            (self.rails_until - now).as_millis()
+        };
+        Some(embassy_time::Instant::now() + Duration::from_millis(rem_ms))
+    }
+
     pub fn start_gray_update(&mut self) -> bool {
         if !self.frame.gray_pending() || self.initial || !self.command(0x10, &[]) {
             return false;

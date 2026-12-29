@@ -1,5 +1,6 @@
 [workspace]
 members = [".", "kernel"]
+exclude = ["host-tests"]
 
 [workspace.dependencies]
 esp-hal  = { version = "1.0.0", features = ["log-04", "unstable"] }

@@ -26,6 +26,7 @@ use super::{
 };
 
 const IMAGE_CACHE_HEADER_SIZE: usize = 8;
+const IMAGE_FLAG_2BPP: u16 = 0x8000;
 const IMAGE_SKIP_MARKER_SIZE: usize = 8;
 // Old unsupported-GIF markers must be retried with the new decoder.
 const IMAGE_SKIP_MAGIC: [u8; 4] = *b"SKP2";
@@ -68,6 +69,7 @@ fn from_smol_image(img: smol_epub::DecodedImage) -> DecodedImage {
         height: img.height,
         data: img.data,
         stride: img.stride,
+        is_2bpp: img.is_2bpp,
     }
 }
 
@@ -875,55 +877,94 @@ pub fn decode_image_streaming(
         )
         .map_err(|msg| Error::from(msg).with_source("image signature"))?;
 
-        let result = if format == ImageFormat::Gif && entry.method == zip::METHOD_STORED {
-            smol_epub::gif::decode_gif_sd(
+        let use_2bpp = crate::board::caps::HAS_GRAY_AA;
+        let result = match (format, entry.method == zip::METHOD_STORED, use_2bpp) {
+            (ImageFormat::Gif, true, true) => smol_epub::gif::decode_gif_sd_2bpp(
                 |off, buf| cursor.read_at(off, buf).map_err(read_err),
                 data_offset,
                 entry.uncomp_size,
                 max_w,
                 max_h,
-            )
-        } else if format == ImageFormat::Gif {
-            smol_epub::gif::decode_gif_deflate_sd(
+            ),
+            (ImageFormat::Gif, true, false) => smol_epub::gif::decode_gif_sd(
+                |off, buf| cursor.read_at(off, buf).map_err(read_err),
+                data_offset,
+                entry.uncomp_size,
+                max_w,
+                max_h,
+            ),
+            (ImageFormat::Gif, false, true) => smol_epub::gif::decode_gif_deflate_sd_2bpp(
                 |off, buf| cursor.read_at(off, buf).map_err(read_err),
                 data_offset,
                 entry.comp_size,
                 max_w,
                 max_h,
-            )
-        } else if format == ImageFormat::Jpeg && entry.method == zip::METHOD_STORED {
-            smol_epub::jpeg::decode_jpeg_sd(
+            ),
+            (ImageFormat::Gif, false, false) => smol_epub::gif::decode_gif_deflate_sd(
+                |off, buf| cursor.read_at(off, buf).map_err(read_err),
+                data_offset,
+                entry.comp_size,
+                max_w,
+                max_h,
+            ),
+            (ImageFormat::Jpeg, true, true) => smol_epub::jpeg::decode_jpeg_sd_2bpp(
                 |off, buf| cursor.read_at(off, buf).map_err(read_err),
                 data_offset,
                 entry.uncomp_size,
                 max_w,
                 max_h,
-            )
-        } else if format == ImageFormat::Jpeg {
-            smol_epub::jpeg::decode_jpeg_deflate_sd(
+            ),
+            (ImageFormat::Jpeg, true, false) => smol_epub::jpeg::decode_jpeg_sd(
+                |off, buf| cursor.read_at(off, buf).map_err(read_err),
+                data_offset,
+                entry.uncomp_size,
+                max_w,
+                max_h,
+            ),
+            (ImageFormat::Jpeg, false, true) => smol_epub::jpeg::decode_jpeg_deflate_sd_2bpp(
                 |off, buf| cursor.read_at(off, buf).map_err(read_err),
                 data_offset,
                 entry.comp_size,
                 entry.uncomp_size,
                 max_w,
                 max_h,
-            )
-        } else if entry.method == zip::METHOD_STORED {
-            smol_epub::png::decode_png_sd(
+            ),
+            (ImageFormat::Jpeg, false, false) => smol_epub::jpeg::decode_jpeg_deflate_sd(
+                |off, buf| cursor.read_at(off, buf).map_err(read_err),
+                data_offset,
+                entry.comp_size,
+                entry.uncomp_size,
+                max_w,
+                max_h,
+            ),
+            (ImageFormat::Png, true, true) => smol_epub::png::decode_png_sd_2bpp(
                 |off, buf| cursor.read_at(off, buf).map_err(read_err),
                 data_offset,
                 entry.uncomp_size,
                 max_w,
                 max_h,
-            )
-        } else {
-            smol_epub::png::decode_png_deflate_sd(
+            ),
+            (ImageFormat::Png, true, false) => smol_epub::png::decode_png_sd(
+                |off, buf| cursor.read_at(off, buf).map_err(read_err),
+                data_offset,
+                entry.uncomp_size,
+                max_w,
+                max_h,
+            ),
+            (ImageFormat::Png, false, true) => smol_epub::png::decode_png_deflate_sd_2bpp(
                 |off, buf| cursor.read_at(off, buf).map_err(read_err),
                 data_offset,
                 entry.comp_size,
                 max_w,
                 max_h,
-            )
+            ),
+            (ImageFormat::Png, false, false) => smol_epub::png::decode_png_deflate_sd(
+                |off, buf| cursor.read_at(off, buf).map_err(read_err),
+                data_offset,
+                entry.comp_size,
+                max_w,
+                max_h,
+            ),
         };
         result
             .map(from_smol_image)
@@ -946,13 +987,15 @@ pub(super) fn load_cached_image(
     }
     let mut header = [0u8; IMAGE_CACHE_HEADER_SIZE];
     k.read_app_subdir_chunk(dir, name, 0, &mut header)?;
-    let width = u16::from_le_bytes([header[0], header[1]]);
+    let raw_w = u16::from_le_bytes([header[0], header[1]]);
+    let is_2bpp = (raw_w & IMAGE_FLAG_2BPP) != 0;
+    let width = raw_w & !IMAGE_FLAG_2BPP;
     let height = u16::from_le_bytes([header[2], header[3]]);
     let fingerprint = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
-    if fingerprint != source_fingerprint {
+    if fingerprint != source_fingerprint || is_2bpp != crate::board::caps::HAS_GRAY_AA {
         return Err(Error::new(
             ErrorKind::InvalidData,
-            "load_cached_image: source changed",
+            "load_cached_image: source or format changed",
         ));
     }
     if width == 0 || height == 0 {
@@ -961,7 +1004,11 @@ pub(super) fn load_cached_image(
             "load_cached_image: zero dimensions",
         ));
     }
-    let stride = (width as usize).div_ceil(8);
+    let stride = if is_2bpp {
+        (width as usize).div_ceil(4)
+    } else {
+        (width as usize).div_ceil(8)
+    };
     let data_len = stride * height as usize;
     if size as usize != IMAGE_CACHE_HEADER_SIZE + data_len {
         return Err(Error::new(
@@ -985,13 +1032,10 @@ pub(super) fn load_cached_image(
         height,
         data,
         stride,
+        is_2bpp,
     })
 }
 
-// read just the 4-byte header of a cached 1-bit image file to
-// extract its decoded dimensions without loading the pixel data.
-// returns None if the file doesn't exist, is too small, or has
-// zero dimensions.
 fn peek_cached_image_size(
     k: &mut KernelHandle<'_>,
     dir: &str,
@@ -1004,10 +1048,16 @@ fn peek_cached_image_size(
     }
     let mut hdr = [0u8; IMAGE_CACHE_HEADER_SIZE];
     k.read_app_subdir_chunk(dir, name, 0, &mut hdr).ok()?;
-    let w = u16::from_le_bytes([hdr[0], hdr[1]]);
+    let raw_w = u16::from_le_bytes([hdr[0], hdr[1]]);
+    let is_2bpp = (raw_w & IMAGE_FLAG_2BPP) != 0;
+    let w = raw_w & !IMAGE_FLAG_2BPP;
     let h = u16::from_le_bytes([hdr[2], hdr[3]]);
     let fingerprint = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
-    if w == 0 || h == 0 || fingerprint != source_fingerprint {
+    if w == 0
+        || h == 0
+        || fingerprint != source_fingerprint
+        || is_2bpp != crate::board::caps::HAS_GRAY_AA
+    {
         return None;
     }
     Some((w, h))
@@ -1097,7 +1147,8 @@ pub(super) fn save_cached_image(
     source_fingerprint: u32,
 ) -> crate::error::Result<()> {
     let mut header = [0u8; IMAGE_CACHE_HEADER_SIZE];
-    header[0..2].copy_from_slice(&img.width.to_le_bytes());
+    let raw_w = img.width | if img.is_2bpp { IMAGE_FLAG_2BPP } else { 0 };
+    header[0..2].copy_from_slice(&raw_w.to_le_bytes());
     header[2..4].copy_from_slice(&img.height.to_le_bytes());
     header[4..8].copy_from_slice(&source_fingerprint.to_le_bytes());
     // Keep the fingerprint invalid until all pixels have been written.  A
