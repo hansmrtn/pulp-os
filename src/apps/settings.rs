@@ -40,7 +40,7 @@ fn adjust_idx(v: &mut u8, up: bool, max: u8) {
 #[cfg(feature = "x4")]
 const ROW_H: u16 = 40;
 #[cfg(feature = "picco")]
-const ROW_H: u16 = 68;
+const ROW_H: u16 = 54;
 #[cfg(feature = "x4")]
 const ROW_GAP: u16 = 6;
 #[cfg(feature = "picco")]
@@ -55,15 +55,37 @@ const VALUE_X: u16 = LABEL_X + LABEL_W + COL_GAP;
 const VALUE_W: u16 = FULL_CONTENT_W - LABEL_W - COL_GAP;
 
 #[cfg(feature = "x4")]
-const REFRESH_ITEM: usize = 6;
+const INVERT_ITEM: usize = 6;
 #[cfg(feature = "picco")]
-const REFRESH_ITEM: usize = 7;
+const INVERT_ITEM: usize = 7;
+
+#[cfg(feature = "picco")]
+const SWITCH_ITEM: usize = 8;
+
+#[cfg(feature = "picco")]
+const TZ_ITEM: usize = 9;
+
+#[cfg(feature = "picco")]
+const WIFI_ITEM: usize = 10;
 
 #[cfg(feature = "x4")]
-const NUM_ITEMS: usize = 7;
+const REFRESH_ITEM: usize = 7;
 #[cfg(feature = "picco")]
+const REFRESH_ITEM: usize = 11;
+
+#[cfg(feature = "x4")]
 const NUM_ITEMS: usize = 8;
+#[cfg(feature = "picco")]
+const NUM_ITEMS: usize = 12;
 const HEADING_ITEMS_GAP: u16 = SECTION_GAP;
+
+#[cfg(feature = "picco")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WifiEdit {
+    None,
+    Ssid,
+    Password,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RescanState {
@@ -90,6 +112,18 @@ pub struct SettingsApp {
     focused: bool,
     #[cfg(feature = "picco")]
     pressed: Option<(usize, i8)>,
+    #[cfg(feature = "picco")]
+    wifi_ssid_view: [u8; 32],
+    #[cfg(feature = "picco")]
+    wifi_ssid_len: u8,
+    #[cfg(feature = "picco")]
+    wifi_edit: WifiEdit,
+    #[cfg(feature = "picco")]
+    wifi_save_pending: bool,
+    #[cfg(feature = "picco")]
+    wifi_sync_pending: bool,
+    #[cfg(feature = "picco")]
+    keyboard: crate::apps::widgets::keyboard::Keyboard,
 }
 
 impl Default for SettingsApp {
@@ -114,6 +148,18 @@ impl SettingsApp {
             focused: false,
             #[cfg(feature = "picco")]
             pressed: None,
+            #[cfg(feature = "picco")]
+            wifi_ssid_view: [0; 32],
+            #[cfg(feature = "picco")]
+            wifi_ssid_len: 0,
+            #[cfg(feature = "picco")]
+            wifi_edit: WifiEdit::None,
+            #[cfg(feature = "picco")]
+            wifi_save_pending: false,
+            #[cfg(feature = "picco")]
+            wifi_sync_pending: false,
+            #[cfg(feature = "picco")]
+            keyboard: crate::apps::widgets::keyboard::Keyboard::new(),
         }
     }
 
@@ -146,6 +192,13 @@ impl SettingsApp {
             5 => "Swap Buttons",
             #[cfg(feature = "picco")]
             6 => "Anti-Alias",
+            i if i == INVERT_ITEM => "Invert",
+            #[cfg(feature = "picco")]
+            i if i == SWITCH_ITEM => "Switch",
+            #[cfg(feature = "picco")]
+            i if i == TZ_ITEM => "Timezone",
+            #[cfg(feature = "picco")]
+            i if i == WIFI_ITEM => "Wi-Fi",
             i if i == REFRESH_ITEM => "Refresh Books",
             _ => "",
         }
@@ -185,6 +238,36 @@ impl SettingsApp {
             #[cfg(feature = "picco")]
             6 => {
                 let _ = write!(buf, "{}", if settings.anti_alias { "On" } else { "Off" });
+            }
+            i if i == INVERT_ITEM => {
+                let _ = write!(buf, "{}", if settings.inverted { "On" } else { "Off" });
+            }
+            #[cfg(feature = "picco")]
+            i if i == SWITCH_ITEM => {
+                let _ = write!(
+                    buf,
+                    "{}",
+                    if settings.switch_invert {
+                        "Invert"
+                    } else {
+                        "Light"
+                    }
+                );
+            }
+            #[cfg(feature = "picco")]
+            i if i == TZ_ITEM => {
+                let _ = write!(buf, "UTC{:+}", settings.tz_offset);
+            }
+            #[cfg(feature = "picco")]
+            i if i == WIFI_ITEM => {
+                if self.wifi_ssid_len > 0 {
+                    let s =
+                        core::str::from_utf8(&self.wifi_ssid_view[..self.wifi_ssid_len as usize])
+                            .unwrap_or("Set");
+                    let _ = write!(buf, "{}", s);
+                } else {
+                    let _ = write!(buf, "Set");
+                }
             }
             i if i == REFRESH_ITEM => match self.rescan {
                 RescanState::Idle => {
@@ -243,6 +326,33 @@ impl SettingsApp {
             #[cfg(feature = "picco")]
             6 => {
                 settings.anti_alias = !settings.anti_alias;
+            }
+            i if i == INVERT_ITEM => {
+                settings.inverted = !settings.inverted;
+            }
+            #[cfg(feature = "picco")]
+            i if i == SWITCH_ITEM => {
+                settings.switch_invert = !settings.switch_invert;
+            }
+            #[cfg(feature = "picco")]
+            i if i == TZ_ITEM => {
+                settings.tz_offset = if up {
+                    (settings.tz_offset + 1).min(14)
+                } else {
+                    (settings.tz_offset - 1).max(-12)
+                };
+            }
+            #[cfg(feature = "picco")]
+            i if i == WIFI_ITEM => {
+                let cur = shared.settings.wifi_config().ssid();
+                self.keyboard.open(
+                    "Wi-Fi Name",
+                    "Next",
+                    cur,
+                    crate::state::settings::WIFI_SSID_CAP,
+                );
+                self.wifi_edit = WifiEdit::Ssid;
+                return;
             }
             i if i == REFRESH_ITEM => {
                 if !matches!(
@@ -336,8 +446,27 @@ impl SettingsApp {
 
 #[cfg(feature = "picco")]
 impl SettingsApp {
+    fn sync_wifi_view(&mut self, shared: &AppServices) {
+        let s = shared.settings.wifi_config().ssid().as_bytes();
+        let n = s.len().min(self.wifi_ssid_view.len());
+        self.wifi_ssid_view[..n].copy_from_slice(&s[..n]);
+        self.wifi_ssid_len = n as u8;
+    }
+
+    pub fn has_wifi_sync_request(&self) -> bool {
+        self.wifi_sync_pending
+    }
+
+    pub fn take_wifi_sync_request(&mut self) -> bool {
+        core::mem::take(&mut self.wifi_sync_pending)
+    }
+
     fn draw_touch(&self, strip: &mut StripBuffer) {
         use crate::apps::widgets::touch_ui;
+        if self.keyboard.is_active() {
+            self.keyboard.draw(strip, self.ui_font_idx);
+            return;
+        }
         touch_ui::header(strip, "Settings", "", true, self.ui_font_idx);
         let font = fonts::body_font(self.ui_font_idx.min(2));
         let mut value = StackFmt::<20>::new();
@@ -365,7 +494,7 @@ impl SettingsApp {
             );
             let stepper = self.value_region(vi);
             self.format_value(i, &mut value);
-            if i >= 5 {
+            if i >= 5 && i != TZ_ITEM {
                 let val_rect = Region::new(stepper.x + 40, stepper.y + 10, 128, stepper.h - 20);
                 if i == REFRESH_ITEM
                     && let RescanState::Start | RescanState::Scanning { .. } = self.rescan
@@ -415,6 +544,10 @@ impl App<AppId> for SettingsApp {
         {
             self.focused = false;
             self.pressed = None;
+            self.wifi_edit = WifiEdit::None;
+            self.wifi_save_pending = false;
+            self.keyboard.close();
+            self.sync_wifi_view(shared);
         }
         self.settings_view = *shared.settings.system_settings();
         ctx.mark_dirty(Region::new(
@@ -430,6 +563,8 @@ impl App<AppId> for SettingsApp {
         #[cfg(feature = "picco")]
         {
             self.pressed = None;
+            self.wifi_edit = WifiEdit::None;
+            self.keyboard.close();
         }
     }
 
@@ -439,6 +574,14 @@ impl App<AppId> for SettingsApp {
         shared: &mut AppServices,
         k: &mut KernelHandle<'_>,
     ) {
+        #[cfg(feature = "picco")]
+        if self.wifi_save_pending {
+            self.wifi_save_pending = false;
+            let _ = shared.settings.save_if_dirty(k);
+            if shared.settings.wifi_config().has_credentials() {
+                self.wifi_sync_pending = true;
+            }
+        }
         match self.rescan {
             RescanState::Idle | RescanState::Done(_) => {}
             RescanState::Start => {
@@ -525,7 +668,16 @@ impl App<AppId> for SettingsApp {
         let vis = self.visible_items();
 
         match event {
-            ActionEvent::Press(Action::Back) => Transition::Pop,
+            ActionEvent::Press(Action::Back) => {
+                #[cfg(feature = "picco")]
+                if self.keyboard.is_active() {
+                    self.keyboard.close();
+                    self.wifi_edit = WifiEdit::None;
+                    ctx.mark_dirty(Region::new(0, 0, SCREEN_W, SCREEN_H));
+                    return Transition::None;
+                }
+                Transition::Pop
+            }
             ActionEvent::LongPress(Action::Back) => Transition::Home,
 
             ActionEvent::Press(Action::Next) | ActionEvent::Press(Action::Prev) => {
@@ -629,15 +781,62 @@ impl App<AppId> for SettingsApp {
         ctx: &mut AppContext,
         shared: &mut AppServices,
     ) -> Transition {
+        if self.keyboard.is_active() {
+            use crate::apps::widgets::keyboard::KeyboardEvent;
+            match self.keyboard.on_tap(x, y) {
+                KeyboardEvent::None => {}
+                KeyboardEvent::Changed(region) => ctx.mark_dirty(region),
+                KeyboardEvent::Cancel => {
+                    self.wifi_edit = WifiEdit::None;
+                    ctx.mark_dirty(Region::new(0, 0, SCREEN_W, SCREEN_H));
+                }
+                KeyboardEvent::Done => match self.wifi_edit {
+                    WifiEdit::Ssid => {
+                        shared
+                            .settings
+                            .wifi_config_mut()
+                            .set_ssid(self.keyboard.bytes());
+                        shared.settings.mark_dirty();
+                        self.sync_wifi_view(shared);
+                        let cur_pass = shared.settings.wifi_config().password();
+                        self.keyboard.open(
+                            "Wi-Fi Password",
+                            "Save",
+                            cur_pass,
+                            crate::state::settings::WIFI_PASS_CAP,
+                        );
+                        self.wifi_edit = WifiEdit::Password;
+                        ctx.mark_dirty(Region::new(0, 0, SCREEN_W, SCREEN_H));
+                    }
+                    WifiEdit::Password => {
+                        shared
+                            .settings
+                            .wifi_config_mut()
+                            .set_pass(self.keyboard.bytes());
+                        shared.settings.mark_dirty();
+                        self.wifi_save_pending = true;
+                        self.keyboard.close();
+                        self.wifi_edit = WifiEdit::None;
+                        ctx.mark_dirty(Region::new(0, 0, SCREEN_W, SCREEN_H));
+                    }
+                    WifiEdit::None => {
+                        self.keyboard.close();
+                        ctx.mark_dirty(Region::new(0, 0, SCREEN_W, SCREEN_H));
+                    }
+                },
+            }
+            return Transition::None;
+        }
         self.focused = false;
         self.clear_touch_press(ctx);
         let point = Region::new(x, y, 1, 1);
         for vi in 0..self.visible_items().min(NUM_ITEMS - self.scroll) {
             let value = self.value_region(vi);
             let item = self.scroll + vi;
-            if value.contains(point) || (item >= 5 && self.row_region(vi).contains(point)) {
+            let is_stepper = item < 5 || item == TZ_ITEM;
+            if value.contains(point) || (!is_stepper && self.row_region(vi).contains(point)) {
                 let up = x >= value.x + value.w - 84;
-                if item < 5 && x >= value.x + 84 && !up {
+                if is_stepper && x >= value.x + 84 && !up {
                     return Transition::None;
                 }
                 let old = self.selected;
@@ -648,7 +847,7 @@ impl App<AppId> for SettingsApp {
                     ctx.mark_dirty(self.row_region(old - self.scroll));
                 }
                 self.adjust(shared, up);
-                if item == 3 || item == 6 {
+                if item == 3 || item == 6 || item == INVERT_ITEM || item == WIFI_ITEM {
                     ctx.mark_dirty(Region::new(0, 0, SCREEN_W, SCREEN_H));
                 } else {
                     ctx.mark_dirty(self.row_region(vi));
@@ -661,16 +860,23 @@ impl App<AppId> for SettingsApp {
 
     #[cfg(feature = "picco")]
     fn on_touch_press(&mut self, x: u16, y: u16, ctx: &mut AppContext) {
+        if self.keyboard.is_active() {
+            if let Some(region) = self.keyboard.on_press(x, y) {
+                ctx.mark_dirty(region);
+            }
+            return;
+        }
         let point = Region::new(x, y, 1, 1);
         let mut next = None;
         for vi in 0..self.visible_items().min(NUM_ITEMS - self.scroll) {
             let value = self.value_region(vi);
             let item = self.scroll + vi;
-            if item >= 5 && (value.contains(point) || self.row_region(vi).contains(point)) {
+            let is_stepper = item < 5 || item == TZ_ITEM;
+            if !is_stepper && (value.contains(point) || self.row_region(vi).contains(point)) {
                 next = Some((vi, 0));
                 break;
             }
-            if item < 5 && value.contains(point) {
+            if is_stepper && value.contains(point) {
                 if x < value.x + 84 {
                     next = Some((vi, -1));
                 } else if x >= value.x + value.w - 84 {
@@ -690,6 +896,9 @@ impl App<AppId> for SettingsApp {
 
     #[cfg(feature = "picco")]
     fn clear_touch_press(&mut self, ctx: &mut AppContext) {
+        if let Some(region) = self.keyboard.clear_press() {
+            ctx.mark_dirty(region);
+        }
         if let Some((vi, _)) = self.pressed.take() {
             ctx.mark_dirty(self.value_region(vi));
         }

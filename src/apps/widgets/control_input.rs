@@ -32,8 +32,10 @@ pub enum ControlAction {
     ThemeNext,
     Books,
     Contents,
+    Bookmark,
     PreviousChapter,
     NextChapter,
+    Invert,
     Refresh,
     Settings,
     Sleep,
@@ -61,6 +63,7 @@ pub struct ControlPanel {
     pub levels: LightLevels,
     pub reading: bool,
     pub has_contents: bool,
+    pub page_bookmarked: bool,
     pub has_previous_chapter: bool,
     pub has_next_chapter: bool,
     pub active_slider: Option<bool>,
@@ -86,7 +89,7 @@ impl ControlPanel {
     }
 
     pub fn has_chapter_row(&self) -> bool {
-        self.reading && (self.has_contents || self.has_previous_chapter || self.has_next_chapter)
+        self.reading
     }
 
     pub fn utility_y(&self) -> u16 {
@@ -135,31 +138,30 @@ impl ControlPanel {
             }
             for (x, enabled, target) in [
                 (
-                    24,
+                    16,
                     self.has_previous_chapter,
                     ControlAction::PreviousChapter,
                 ),
-                (168, self.has_contents, ControlAction::Contents),
-                (312, self.has_next_chapter, ControlAction::NextChapter),
+                (128, self.has_contents, ControlAction::Contents),
+                (240, true, ControlAction::Bookmark),
+                (352, self.has_next_chapter, ControlAction::NextChapter),
             ] {
-                if enabled && let Some(found) = action([x, CHAPTER_ROW_Y, 144, ACTION_H], target) {
+                if enabled && let Some(found) = action([x, CHAPTER_ROW_Y, 112, ACTION_H], target) {
                     return Some(found);
                 }
             }
         }
         [
             ControlAction::Books,
-            ControlAction::Settings,
+            ControlAction::Invert,
             ControlAction::Refresh,
+            ControlAction::Settings,
             ControlAction::Sleep,
         ]
         .into_iter()
         .enumerate()
         .find_map(|(i, target)| {
-            action(
-                [16 + i as u16 * 112, self.utility_y(), 112, ACTION_H],
-                target,
-            )
+            action([10 + i as u16 * 92, self.utility_y(), 92, ACTION_H], target)
         })
     }
 
@@ -370,10 +372,17 @@ mod tests {
         panel.has_contents = true;
         assert_eq!(
             panel.on_touch(TouchEvent::Tap {
-                x: 240,
+                x: 180,
                 y: CHAPTER_ROW_Y + 20
             }),
             ControlResult::Action(ControlAction::Contents)
+        );
+        assert_eq!(
+            panel.on_touch(TouchEvent::Tap {
+                x: 280,
+                y: CHAPTER_ROW_Y + 20
+            }),
+            ControlResult::Action(ControlAction::Bookmark)
         );
         assert_eq!(
             panel.on_touch(TouchEvent::Tap {

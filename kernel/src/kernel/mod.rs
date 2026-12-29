@@ -44,6 +44,8 @@ pub struct Kernel {
     pub(crate) delay: Delay,
     pub(crate) sd_ok: bool,
     pub(crate) battery: Reading,
+    #[cfg(feature = "picco")]
+    pub(crate) clock_utc: Option<crate::drivers::rtc_clock::ClockTime>,
     pub(crate) partial_refreshes: u32,
     pub(crate) total_partial_refreshes: u32,
     pub(crate) total_full_refreshes: u32,
@@ -74,6 +76,8 @@ impl Kernel {
             delay,
             sd_ok,
             battery,
+            #[cfg(feature = "picco")]
+            clock_utc: None,
             partial_refreshes: 0,
             total_partial_refreshes: 0,
             total_full_refreshes: 0,
@@ -86,7 +90,18 @@ impl Kernel {
 
     #[inline]
     pub fn handle(&self) -> KernelHandle<'_> {
-        KernelHandle::new(&self.sd, self.sd_ok, self.battery)
+        KernelHandle::new(
+            &self.sd,
+            self.sd_ok,
+            self.battery,
+            #[cfg(feature = "picco")]
+            self.clock_utc,
+        )
+    }
+
+    #[cfg(feature = "picco")]
+    pub fn set_clock_utc(&mut self, clock_utc: Option<crate::drivers::rtc_clock::ClockTime>) {
+        self.clock_utc = clock_utc;
     }
 
     #[inline]

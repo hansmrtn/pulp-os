@@ -144,6 +144,8 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
     let battery_empty = (0..EmptyDetector::READINGS).all(|_| input.read_battery().is_empty());
 
     let mut kernel = Kernel::new(sd, epd, STRIP.take(), delay, sd_ok, battery);
+    #[cfg(feature = "picco")]
+    kernel.set_clock_utc(input.read_clock_utc());
 
     #[cfg(feature = "picco")]
     if battery_empty {

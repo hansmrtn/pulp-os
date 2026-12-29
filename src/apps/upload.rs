@@ -337,11 +337,25 @@ pub(super) async fn run_upload_mode(
         core::str::from_utf8(&ip_buf[1..ip_len.saturating_sub(1)]).unwrap_or("?")
     );
 
+    #[cfg(feature = "picco")]
+    let ntp_ok = match select(runner.run(), sync_ntp(stack)).await {
+        Either::Second(ok) => ok,
+        _ => false,
+    };
+    #[cfg(feature = "x4")]
+    let ntp_ok = false;
+
     let mut pin_buf = [0u8; 24];
     let pin_len = stack_fmt(&mut pin_buf, |w| {
         let _ = write!(w, "PIN: {:06}", upload_pin);
     });
     let pin_str = core::str::from_utf8(&pin_buf[..pin_len]).unwrap_or("PIN: ------");
+
+    let status_line = if ntp_ok {
+        "Clock synced via NTP"
+    } else {
+        "Press BACK to exit"
+    };
 
     render_screen(
         epd,
@@ -350,7 +364,7 @@ pub(super) async fn run_upload_mode(
         heading,
         body,
         &["http://pulp.local/", ip_str, pin_str],
-        Some("Press BACK to exit"),
+        Some(status_line),
         #[cfg(feature = "x4")]
         bumps,
         false,
@@ -1085,6 +1099,156 @@ fn request_authorized(headers: &[u8], expected: u32) -> bool {
         parsed = next;
     }
     parsed == expected
+}
+
+#[cfg(feature = "picco")]
+pub(crate) async fn run_ntp_sync(
+    epd: &mut Epd,
+    strip: &mut StripBuffer,
+    delay: &mut Delay,
+    wifi: esp_hal::peripherals::WIFI<'static>,
+    wifi_cfg: &WifiConfig,
+    ui_font_size_idx: u8,
+) -> UploadExit {
+    let uf = fonts::UiFonts::for_size(ui_font_size_idx);
+    let (heading, body) = (uf.heading, uf.body);
+    let ssid = wifi_cfg.ssid();
+    let password = wifi_cfg.password();
+    if ssid.is_empty() {
+        return UploadExit::Back;
+    }
+
+    let mut msg = [0u8; 64];
+    let n = stack_fmt(&mut msg, |w| {
+        let _ = write!(w, "Syncing clock via '{}'...", ssid);
+    });
+    render_screen(
+        epd,
+        strip,
+        delay,
+        heading,
+        body,
+        &[core::str::from_utf8(&msg[..n]).unwrap_or("Syncing clock...")],
+        Some("Press BACK to skip"),
+        true,
+    )
+    .await;
+
+    let Ok(radio) = esp_radio::init() else {
+        info!("ntp: radio init failed");
+        return UploadExit::Back;
+    };
+    let Ok((mut wifi_ctrl, interfaces)) = esp_radio::wifi::new(&radio, wifi, Config::default())
+    else {
+        info!("ntp: wifi init failed");
+        return UploadExit::Back;
+    };
+    let client_cfg = ClientConfig::default()
+        .with_ssid(String::from(ssid))
+        .with_password(String::from(password));
+    if wifi_ctrl
+        .set_config(&ModeConfig::Client(client_cfg))
+        .is_err()
+        || wifi_ctrl.start_async().await.is_err()
+    {
+        info!("ntp: wifi start failed");
+        return UploadExit::Back;
+    }
+
+    let connected = match select(
+        embassy_time::with_timeout(Duration::from_secs(15), wifi_ctrl.connect_async()),
+        drain_until_back(),
+    )
+    .await
+    {
+        Either::First(Ok(Ok(()))) => true,
+        Either::Second(exit) => {
+            let _ = wifi_ctrl.stop_async().await;
+            return exit;
+        }
+        _ => false,
+    };
+
+    if connected {
+        let net_config = embassy_net::Config::dhcpv4(Default::default());
+        let seed = {
+            let rng = esp_hal::rng::Rng::new();
+            (rng.random() as u64) << 32 | rng.random() as u64
+        };
+        let mut resources = embassy_net::StackResources::<4>::new();
+        let (stack, mut runner) =
+            embassy_net::new(interfaces.sta, net_config, &mut resources, seed);
+
+        let got_ip = match select(
+            runner.run(),
+            select(
+                embassy_time::with_timeout(Duration::from_secs(10), stack.wait_config_up()),
+                drain_until_back(),
+            ),
+        )
+        .await
+        {
+            Either::Second(Either::First(Ok(()))) => true,
+            Either::Second(Either::Second(exit)) => {
+                let _ = wifi_ctrl.stop_async().await;
+                return exit;
+            }
+            _ => false,
+        };
+
+        if got_ip {
+            let _ = select(runner.run(), sync_ntp(stack)).await;
+        }
+    }
+
+    let _ = wifi_ctrl.stop_async().await;
+    UploadExit::Back
+}
+
+#[cfg(feature = "picco")]
+async fn sync_ntp(stack: embassy_net::Stack<'_>) -> bool {
+    const NTP_EPOCH_OFFSET: u64 = 2_208_988_800;
+    const SERVERS: [[u8; 4]; 2] = [[162, 159, 200, 1], [216, 239, 35, 0]];
+
+    let mut rx_meta = [PacketMetadata::EMPTY; 2];
+    let mut rx_buf = [0u8; 64];
+    let mut tx_meta = [PacketMetadata::EMPTY; 2];
+    let mut tx_buf = [0u8; 64];
+    let mut socket = UdpSocket::new(stack, &mut rx_meta, &mut rx_buf, &mut tx_meta, &mut tx_buf);
+    if socket.bind(0).is_err() {
+        return false;
+    }
+
+    let mut req = [0u8; 48];
+    req[0] = 0x23; // LI=0, VN=4, Mode=3 (client)
+    let mut resp = [0u8; 48];
+
+    for ip in SERVERS {
+        let dest = embassy_net::IpEndpoint::new(
+            embassy_net::IpAddress::v4(ip[0], ip[1], ip[2], ip[3]),
+            123,
+        );
+        if socket.send_to(&req, dest).await.is_err() {
+            continue;
+        }
+        if let Ok(Ok((n, _))) =
+            embassy_time::with_timeout(Duration::from_secs(2), socket.recv_from(&mut resp)).await
+            && n >= 48
+        {
+            let ntp_secs = u32::from_be_bytes([resp[40], resp[41], resp[42], resp[43]]) as u64;
+            if ntp_secs > NTP_EPOCH_OFFSET {
+                let utc = crate::drivers::rtc_clock::unix_to_utc(ntp_secs - NTP_EPOCH_OFFSET);
+                info!(
+                    "ntp: synced {:04}-{:02}-{:02} {:02}:{:02}:{:02} UTC",
+                    utc.year, utc.month, utc.day, utc.hour, utc.minute, utc.second
+                );
+                tasks::SET_CLOCK_UTC.signal(utc);
+                return true;
+            }
+        }
+    }
+    info!("ntp: sync timed out");
+    false
 }
 
 async fn mdns_respond_once(stack: embassy_net::Stack<'_>, ip_octets: [u8; 4]) {

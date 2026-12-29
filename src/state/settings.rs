@@ -69,12 +69,17 @@ pub struct SystemSettings {
     pub ui_font_size_idx: u8,
     pub reading_theme: u8,
     pub swap_buttons: bool,
+    pub inverted: bool,
     #[cfg(feature = "picco")]
     pub brightness: u8,
     #[cfg(feature = "picco")]
     pub warmth: u8,
     #[cfg(feature = "picco")]
     pub anti_alias: bool,
+    #[cfg(feature = "picco")]
+    pub switch_invert: bool,
+    #[cfg(feature = "picco")]
+    pub tz_offset: i8,
 }
 
 impl Default for SystemSettings {
@@ -92,12 +97,17 @@ impl SystemSettings {
             ui_font_size_idx: DEFAULT_FONT_SIZE_IDX,
             reading_theme: DEFAULT_READING_THEME,
             swap_buttons: false,
+            inverted: false,
             #[cfg(feature = "picco")]
             brightness: 50,
             #[cfg(feature = "picco")]
             warmth: 50,
             #[cfg(feature = "picco")]
             anti_alias: false,
+            #[cfg(feature = "picco")]
+            switch_invert: false,
+            #[cfg(feature = "picco")]
+            tz_offset: -8,
         }
     }
 
@@ -117,6 +127,7 @@ impl SystemSettings {
         {
             self.brightness = self.brightness.min(100);
             self.warmth = self.warmth.min(100);
+            self.tz_offset = self.tz_offset.clamp(-12, 14);
         }
     }
 
@@ -156,13 +167,13 @@ impl WifiConfig {
         self.ssid_len > 0
     }
 
-    fn set_ssid(&mut self, val: &[u8]) {
+    pub fn set_ssid(&mut self, val: &[u8]) {
         let n = val.len().min(WIFI_SSID_CAP);
         self.ssid[..n].copy_from_slice(&val[..n]);
         self.ssid_len = n as u8;
     }
 
-    fn set_pass(&mut self, val: &[u8]) {
+    pub fn set_pass(&mut self, val: &[u8]) {
         let n = val.len().min(WIFI_PASS_CAP);
         self.pass[..n].copy_from_slice(&val[..n]);
         self.pass_len = n as u8;
@@ -241,6 +252,10 @@ impl SettingsStore {
         &self.wifi
     }
 
+    pub fn wifi_config_mut(&mut self) -> &mut WifiConfig {
+        &mut self.wifi
+    }
+
     pub fn mark_dirty(&mut self) {
         self.dirty = true;
     }
@@ -302,8 +317,23 @@ fn apply_setting(key: &[u8], val: &[u8], s: &mut SystemSettings, w: &mut WifiCon
         b"swap_buttons" => {
             s.swap_buttons = val == b"1" || val == b"true";
         }
+        b"inverted" => {
+            s.inverted = val == b"1" || val == b"true";
+        }
         #[cfg(feature = "picco")]
         b"anti_alias" => s.anti_alias = val == b"1" || val == b"true",
+        #[cfg(feature = "picco")]
+        b"switch_invert" => s.switch_invert = val == b"1" || val == b"true",
+        #[cfg(feature = "picco")]
+        b"tz_offset" => {
+            if let Some(neg) = val.strip_prefix(b"-") {
+                if let Some(v) = parse_u16(neg) {
+                    s.tz_offset = (-(v as i16)).clamp(-12, 14) as i8;
+                }
+            } else if let Some(v) = parse_u16(val.strip_prefix(b"+").unwrap_or(val)) {
+                s.tz_offset = (v as i16).clamp(-12, 14) as i8;
+            }
+        }
         #[cfg(feature = "picco")]
         b"brightness" => {
             if let Some(v) = parse_u16(val) {
@@ -401,6 +431,7 @@ pub fn write_settings_txt(s: &SystemSettings, w: &WifiConfig, buf: &mut [u8]) ->
 
     wr.put(b"\n# control settings\n");
     wr.kv_num(b"swap_buttons", if s.swap_buttons { 1 } else { 0 });
+    wr.kv_num(b"inverted", u16::from(s.inverted));
 
     #[cfg(feature = "picco")]
     {
@@ -408,6 +439,15 @@ pub fn write_settings_txt(s: &SystemSettings, w: &WifiConfig, buf: &mut [u8]) ->
         wr.kv_num(b"brightness", s.brightness as u16);
         wr.kv_num(b"warmth", s.warmth as u16);
         wr.kv_num(b"anti_alias", u16::from(s.anti_alias));
+        wr.kv_num(b"switch_invert", u16::from(s.switch_invert));
+        wr.put(b"tz_offset=");
+        if s.tz_offset < 0 {
+            wr.put(b"-");
+            wr.put_u16((-s.tz_offset) as u16);
+        } else {
+            wr.put_u16(s.tz_offset as u16);
+        }
+        wr.put(b"\n");
     }
 
     wr.put(b"\n# wifi credentials for upload mode\n");

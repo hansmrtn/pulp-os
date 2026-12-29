@@ -17,6 +17,8 @@ pub mod control_input;
 pub mod controls;
 #[cfg(feature = "picco")]
 pub mod icons;
+#[cfg(feature = "picco")]
+pub mod keyboard;
 pub mod list;
 pub mod quick_menu;
 pub mod selectable_row;

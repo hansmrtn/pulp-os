@@ -10,6 +10,8 @@ pub enum Event {
     Touch(super::touch::TouchEvent),
     #[cfg(feature = "picco")]
     FrontlightChanged(bool),
+    #[cfg(feature = "picco")]
+    SwitchChanged(bool),
     // the cell must not be drained further; repeats until the device sleeps
     #[cfg(feature = "picco")]
     BatteryEmpty,

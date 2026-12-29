@@ -43,17 +43,31 @@ pub struct KernelHandle<'k> {
     sd: &'k SdStorage,
     sd_ok: bool,
     battery: Reading,
+    #[cfg(feature = "picco")]
+    clock_utc: Option<crate::drivers::rtc_clock::ClockTime>,
     display_busy: bool,
 }
 
 impl<'k> KernelHandle<'k> {
-    pub(crate) fn new(sd: &'k SdStorage, sd_ok: bool, battery: Reading) -> Self {
+    pub(crate) fn new(
+        sd: &'k SdStorage,
+        sd_ok: bool,
+        battery: Reading,
+        #[cfg(feature = "picco")] clock_utc: Option<crate::drivers::rtc_clock::ClockTime>,
+    ) -> Self {
         Self {
             sd,
             sd_ok,
             battery,
+            #[cfg(feature = "picco")]
+            clock_utc,
             display_busy: false,
         }
+    }
+
+    #[cfg(feature = "picco")]
+    pub fn clock_utc(&self) -> Option<crate::drivers::rtc_clock::ClockTime> {
+        self.clock_utc
     }
 
     pub(crate) fn while_display_busy(mut self) -> Self {

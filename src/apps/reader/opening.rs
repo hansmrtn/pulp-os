@@ -141,15 +141,24 @@ impl OpeningFeedback {
                 fonts::chrome_font(),
                 Alignment::Center,
             );
+            let cx = (480 - image.width as i32) / 2;
+            let cy = 200 + (COVER_H as i32 - image.height as i32) / 2;
+            let inverted = strip.is_inverted();
+            if inverted {
+                touch_ui::fill(
+                    strip,
+                    Region::new(cx as u16, cy as u16, image.width, image.height),
+                );
+            }
             strip.blit_1bpp(
                 &image.data,
                 0,
                 image.width as usize,
                 image.height as usize,
                 image.stride,
-                (480 - image.width as i32) / 2,
-                200 + (COVER_H as i32 - image.height as i32) / 2,
-                true,
+                cx,
+                cy,
+                !inverted,
             );
             touch_ui::loading_box(strip, Region::new(90, 608, 300, 44), message, self.spinner);
         } else {

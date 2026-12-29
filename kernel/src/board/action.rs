@@ -108,7 +108,10 @@ impl ButtonMapper {
             Event::LongPress(b) => ActionEvent::LongPress(self.map_button(b)),
             Event::Repeat(b) => ActionEvent::Repeat(self.map_button(b)),
             #[cfg(feature = "picco")]
-            Event::Touch(_) | Event::FrontlightChanged(_) | Event::BatteryEmpty => return None,
+            Event::Touch(_)
+            | Event::FrontlightChanged(_)
+            | Event::SwitchChanged(_)
+            | Event::BatteryEmpty => return None,
         })
     }
 }

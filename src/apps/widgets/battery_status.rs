@@ -1,16 +1,19 @@
-// Battery line shown at the top of Home on Picco.
+// Battery and clock line shown at the top of Home on Picco.
 use crate::drivers::battery::{ChargeState, Reading};
+use crate::drivers::rtc_clock::ClockTime;
 use crate::drivers::strip::StripBuffer;
 use crate::fonts;
 use crate::ui::{Alignment, Region, StackFmt};
 use core::fmt::Write;
 
+pub const CLOCK_REGION: Region = Region::new(24, 16, 160, 24);
 pub const REGION: Region = Region::new(216, 16, 240, 24);
 const LOW: u8 = 10;
 
 #[derive(Default)]
 pub struct BatteryStatus {
     shown: Option<Reading>,
+    shown_hm: Option<(u8, u8)>,
 }
 
 impl BatteryStatus {
@@ -28,6 +31,16 @@ impl BatteryStatus {
             self.shown = Some(now);
         }
         changed
+    }
+
+    pub fn update_clock(&mut self, utc: Option<ClockTime>, tz_offset: i8) -> bool {
+        let hm = utc.map(|t| t.local_hm(tz_offset));
+        if self.shown_hm != hm {
+            self.shown_hm = hm;
+            true
+        } else {
+            false
+        }
     }
 
     pub fn label(&self) -> StackFmt<32> {
@@ -48,6 +61,25 @@ impl BatteryStatus {
     }
 
     pub fn draw(&self, strip: &mut StripBuffer) {
+        if let Some((h, m)) = self.shown_hm {
+            let mut clk = StackFmt::<8>::new();
+            let _ = write!(clk, "{:02}:{:02}", h, m);
+            super::touch_ui::text(
+                strip,
+                CLOCK_REGION,
+                clk.as_str(),
+                fonts::chrome_font(),
+                Alignment::CenterLeft,
+            );
+        } else {
+            super::touch_ui::text(
+                strip,
+                CLOCK_REGION,
+                "pulp-os",
+                fonts::chrome_font(),
+                Alignment::CenterLeft,
+            );
+        }
         super::touch_ui::text(
             strip,
             REGION,

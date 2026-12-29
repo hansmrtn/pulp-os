@@ -1,6 +1,8 @@
 mod epubs;
 pub(in crate::apps) mod images;
 #[cfg(feature = "picco")]
+pub(in crate::apps) mod marks;
+#[cfg(feature = "picco")]
 mod opening;
 mod paging;
 
@@ -601,6 +603,16 @@ pub struct ReaderApp {
 
     #[cfg(feature = "x4")]
     pub(super) bat_pct: u8,
+    #[cfg(feature = "picco")]
+    clock_hm: Option<(u8, u8)>,
+    #[cfg(feature = "picco")]
+    marks: marks::BookMarks,
+    #[cfg(feature = "picco")]
+    marks_loaded: bool,
+    #[cfg(feature = "picco")]
+    marks_dirty: bool,
+    #[cfg(feature = "picco")]
+    toc_showing_marks: bool,
     pub(super) position_dirty: bool,
     perf_started: Option<Instant>,
     perf_label: &'static str,
@@ -707,6 +719,16 @@ impl ReaderApp {
 
             #[cfg(feature = "x4")]
             bat_pct: 0,
+            #[cfg(feature = "picco")]
+            clock_hm: None,
+            #[cfg(feature = "picco")]
+            marks: marks::BookMarks::new(),
+            #[cfg(feature = "picco")]
+            marks_loaded: false,
+            #[cfg(feature = "picco")]
+            marks_dirty: false,
+            #[cfg(feature = "picco")]
+            toc_showing_marks: false,
             position_dirty: false,
             perf_started: None,
             perf_label: "",
@@ -825,7 +847,54 @@ impl ReaderApp {
 
     #[cfg(feature = "picco")]
     pub fn has_contents(&self) -> bool {
-        self.epub.toc.as_ref().is_some_and(|toc| !toc.is_empty())
+        self.epub.toc.as_ref().is_some_and(|toc| !toc.is_empty()) || !self.marks.is_empty()
+    }
+
+    #[cfg(feature = "picco")]
+    fn marks_dir_buf(&self) -> [u8; 8] {
+        cache::dir_name_for_hash(cache::fnv1a(&self.filename[..self.filename_len]))
+    }
+
+    #[cfg(feature = "picco")]
+    fn current_page_range(&self) -> (u16, u32, u32) {
+        let ch = if self.is_epub { self.epub.chapter } else { 0 };
+        let start = self.byte_offset();
+        let end = self
+            .pg
+            .offsets
+            .get(self.pg.page + 1)
+            .copied()
+            .unwrap_or_else(|| start.saturating_add(512));
+        (ch, start, end)
+    }
+
+    #[cfg(feature = "picco")]
+    pub fn is_current_page_bookmarked(&self) -> bool {
+        let (ch, start, end) = self.current_page_range();
+        self.marks.find_in_range(ch, start, end).is_some()
+    }
+
+    #[cfg(feature = "picco")]
+    pub fn toggle_page_bookmark(&mut self) -> bool {
+        let (ch, start, end) = self.current_page_range();
+        let mut snippet = StackFmt::<48>::new();
+        for i in 0..self.pg.line_count {
+            let line = &self.pg.lines[i];
+            if !line.is_image() {
+                let raw = &self.pg.buf[line.start as usize..(line.start + line.len) as usize];
+                for &b in raw {
+                    if b >= 0x20 && b < 0x7f && snippet.as_str().len() < 40 {
+                        let _ = snippet.write_char(b as char);
+                    }
+                }
+                if !snippet.as_str().trim().is_empty() {
+                    break;
+                }
+            }
+        }
+        let added = self.marks.toggle(ch, start, end, snippet.as_str());
+        self.marks_dirty = true;
+        added
     }
 
     #[cfg(feature = "picco")]
@@ -863,13 +932,20 @@ impl ReaderApp {
     #[cfg(feature = "picco")]
     fn draw_touch_contents(&self, strip: &mut StripBuffer) {
         use crate::apps::widgets::{touch_layout, touch_ui};
-        let Some(toc) = self.epub.toc.as_ref() else {
-            touch_ui::header(strip, "Contents", "", true, self.ui_font_idx);
-            return;
-        };
+        let has_toc = self.epub.toc.as_ref().is_some_and(|t| !t.is_empty());
+        let show_marks = self.toc_showing_marks || !has_toc;
         let visible = self.toc_visible_lines();
         let mut status = StackFmt::<24>::new();
-        if !toc.is_empty() {
+        if !self.marks.is_empty() && has_toc {
+            if show_marks {
+                let _ = write!(status, "Contents >");
+            } else {
+                let _ = write!(status, "Marks ({})", self.marks.len());
+            }
+        } else if !show_marks
+            && let Some(toc) = self.epub.toc.as_ref()
+            && !toc.is_empty()
+        {
             let pages = toc.len().div_ceil(visible);
             if pages > 1 {
                 let _ = write!(status, "p{}/{}", self.epub.toc_scroll / visible + 1, pages);
@@ -877,8 +953,45 @@ impl ReaderApp {
                 let _ = write!(status, "{}", toc.len());
             }
         }
-        touch_ui::header(strip, "Contents", status.as_str(), true, self.ui_font_idx);
+        touch_ui::header(
+            strip,
+            if show_marks { "Bookmarks" } else { "Contents" },
+            status.as_str(),
+            true,
+            self.ui_font_idx,
+        );
         let font = fonts::body_font(self.ui_font_idx);
+        if show_marks {
+            for i in 0..visible.min(self.marks.len().saturating_sub(self.epub.toc_scroll)) {
+                let index = self.epub.toc_scroll + i;
+                let Some(mark) = self.marks.get(index) else {
+                    break;
+                };
+                let rect = touch_ui::region(touch_layout::list_row(i, self.toc_row_height()));
+                if !rect.intersects(strip.logical_window()) {
+                    continue;
+                }
+                let fg = touch_ui::press_highlight(strip, rect, self.toc_pressed == Some(i));
+                let mut line = StackFmt::<64>::new();
+                if self.is_epub {
+                    let _ = write!(line, "Ch {}  {}", mark.chapter + 1, mark.snippet_str());
+                } else {
+                    let _ = write!(line, "{}", mark.snippet_str());
+                }
+                touch_ui::text_fg(
+                    strip,
+                    Region::new(36, rect.y, 420, rect.h),
+                    line.as_str(),
+                    font,
+                    Alignment::CenterLeft,
+                    fg,
+                );
+            }
+            return;
+        }
+        let Some(toc) = self.epub.toc.as_ref() else {
+            return;
+        };
         for i in 0..visible.min(toc.len().saturating_sub(self.epub.toc_scroll)) {
             let index = self.epub.toc_scroll + i;
             let entry = &toc.entries[index];
@@ -1426,6 +1539,13 @@ impl App<AppId> for ReaderApp {
         self.title_len = n as u8;
         #[cfg(feature = "picco")]
         {
+            #[cfg(feature = "picco")]
+            {
+                self.marks.clear();
+                self.marks_loaded = false;
+                self.marks_dirty = false;
+                self.toc_showing_marks = false;
+            }
             self.opening.start(same_book);
             self.epub.meta = EpubMeta::new();
             if let Some((title, _)) = _shared.library.find_title(&self.filename[..len])
@@ -1547,7 +1667,27 @@ impl App<AppId> for ReaderApp {
         k: &mut KernelHandle<'_>,
     ) {
         #[cfg(feature = "picco")]
-        self.poll_opening_cover(k);
+        {
+            self.poll_opening_cover(k);
+            if !self.marks_loaded && self.filename_len > 0 {
+                let dir = self.marks_dir_buf();
+                self.marks.load(k, cache::dir_name_str(&dir));
+                self.marks_loaded = true;
+            }
+            if self.marks_dirty && self.filename_len > 0 {
+                let dir = self.marks_dir_buf();
+                self.marks.save(k, cache::dir_name_str(&dir));
+                self.marks_dirty = false;
+            }
+            let tz = shared.settings.system_settings().tz_offset;
+            let hm = k.clock_utc().map(|t| t.local_hm(tz));
+            if self.clock_hm != hm {
+                self.clock_hm = hm;
+                if self.state == State::Ready && !self.opening.active {
+                    ctx.mark_dirty_coalesced(STATUS_REGION);
+                }
+            }
+        }
         #[cfg(feature = "x4")]
         {
             self.bat_pct = k.battery().percent().unwrap_or(0);
@@ -1561,7 +1701,18 @@ impl App<AppId> for ReaderApp {
         // NeedBookmark always transitions immediately to another state,
         // so handle it first and fall through to the main match.
         if self.state == State::NeedBookmark {
-            self.bookmark_load(&shared.bookmarks);
+            #[cfg(feature = "picco")]
+            let jumped = shared.pending_jump.take();
+            #[cfg(feature = "x4")]
+            let jumped: Option<(u16, u32)> = None;
+            if let Some((ch, off)) = jumped {
+                self.restore_offset = Some(off);
+                if self.is_epub {
+                    self.epub.chapter = ch;
+                }
+            } else {
+                self.bookmark_load(&shared.bookmarks);
+            }
             if self.restore_offset.is_some() {
                 self.begin_perf("restore-to-book");
             }
@@ -2027,14 +2178,22 @@ impl App<AppId> for ReaderApp {
                 }
             }
             QA_TOC => {
-                if self.is_epub && self.epub.toc.as_ref().is_some_and(|t| !t.is_empty()) {
-                    let toc = self.epub.toc.as_ref().unwrap();
-                    log::info!("toc: opening ({} entries)", toc.len());
+                let has_toc = self.is_epub && self.epub.toc.as_ref().is_some_and(|t| !t.is_empty());
+                #[cfg(feature = "picco")]
+                let has_marks = !self.marks.is_empty();
+                #[cfg(feature = "x4")]
+                let has_marks = false;
+                if has_toc || has_marks {
+                    #[cfg(feature = "picco")]
+                    {
+                        self.toc_showing_marks = !has_toc;
+                    }
                     self.epub.toc_selected = 0;
                     self.epub.toc_scroll = 0;
-                    if let Some(i) = toc.entries[..toc.len()]
-                        .iter()
-                        .position(|e| e.spine_idx == self.epub.chapter)
+                    if let Some(toc) = self.epub.toc.as_ref()
+                        && let Some(i) = toc.entries[..toc.len()]
+                            .iter()
+                            .position(|e| e.spine_idx == self.epub.chapter)
                     {
                         self.epub.toc_selected = i;
                         let vis = self.toc_visible_lines();
@@ -2103,6 +2262,14 @@ impl App<AppId> for ReaderApp {
     ) -> Transition {
         self.clear_touch_press(ctx);
         if self.state == State::ShowToc {
+            let has_toc = self.epub.toc.as_ref().is_some_and(|t| !t.is_empty());
+            if !self.marks.is_empty() && has_toc && x >= 310 && y < 72 {
+                self.toc_showing_marks = !self.toc_showing_marks;
+                self.epub.toc_scroll = 0;
+                self.epub.toc_selected = 0;
+                ctx.mark_dirty(PAGE_REGION);
+                return Transition::None;
+            }
             let Some(row) = crate::apps::widgets::touch_layout::list_hit(
                 x,
                 y,
@@ -2112,6 +2279,25 @@ impl App<AppId> for ReaderApp {
                 return Transition::None;
             };
             let idx = self.epub.toc_scroll + row;
+            if self.toc_showing_marks || !has_toc {
+                if let Some(mark) = self.marks.get(idx).copied() {
+                    if self.is_epub {
+                        if mark.chapter != self.epub.chapter {
+                            self.epub.chapter = mark.chapter;
+                            self.epub.ch_cache = Vec::new();
+                        }
+                        self.reset_paging();
+                        self.restore_offset = Some(mark.byte_offset);
+                        self.state = State::NeedIndex;
+                    } else {
+                        self.reset_paging();
+                        self.restore_offset = Some(mark.byte_offset);
+                        self.state = State::NeedIndex;
+                    }
+                    ctx.mark_dirty(PAGE_REGION);
+                }
+                return Transition::None;
+            }
             if self.epub.toc.as_ref().is_some_and(|toc| idx < toc.len()) {
                 self.epub.toc_selected = idx;
                 self.toc_focused = false;
@@ -2305,6 +2491,30 @@ impl App<AppId> for ReaderApp {
                 sbuf.as_str(),
                 Alignment::CenterRight,
                 cf,
+            );
+        }
+
+        #[cfg(feature = "picco")]
+        if let Some((h, m)) = self.clock_hm {
+            let mut cbuf = StackFmt::<8>::new();
+            let _ = write!(cbuf, "{:02}:{:02}", h, m);
+            draw_chrome_text(
+                strip,
+                Region::new(STATUS_REGION.x, STATUS_REGION.y, 100, STATUS_REGION.h),
+                cbuf.as_str(),
+                Alignment::CenterLeft,
+                cf,
+            );
+        }
+
+        #[cfg(feature = "picco")]
+        if self.state == State::Ready && self.is_current_page_bookmarked() {
+            crate::apps::widgets::icons::draw(
+                strip,
+                &crate::apps::widgets::icons::BOOKMARK_FILLED,
+                456,
+                8,
+                true,
             );
         }
 

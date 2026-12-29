@@ -339,7 +339,11 @@ pub fn draw_thumb(strip: &mut StripBuffer, slot: Region, image: &DecodedImage, p
     let x = slot.x + slot.w.saturating_sub(image.width) / 2;
     let y = slot.y + slot.h.saturating_sub(image.height) / 2;
     let box_rect = Region::new(x, y, image.width, image.height);
-    if pressed {
+    let inverted = strip.is_inverted();
+    if inverted {
+        // Pre-invert the cover so the final strip.invert() restores its true artwork.
+        touch_ui::fill(strip, box_rect);
+    } else if pressed {
         touch_ui::clear(strip, box_rect);
     }
     strip.blit_1bpp(
@@ -350,7 +354,7 @@ pub fn draw_thumb(strip: &mut StripBuffer, slot: Region, image: &DecodedImage, p
         image.stride,
         x as i32,
         y as i32,
-        true,
+        !inverted,
     );
     let border = if pressed {
         BinaryColor::Off

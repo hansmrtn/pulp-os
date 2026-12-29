@@ -115,6 +115,46 @@ enum MenuAction {
     OpenBookmarks,
 }
 
+#[cfg(feature = "picco")]
+const MAX_SAVED_MARKS: usize = 32;
+
+#[cfg(feature = "picco")]
+#[derive(Clone, Copy)]
+struct SavedMark {
+    filename: [u8; 32],
+    name_len: u8,
+    title: [u8; 64],
+    title_len: u8,
+    chapter: u16,
+    byte_offset: u32,
+    snippet: [u8; 40],
+    snippet_len: u8,
+    is_epub: bool,
+}
+
+#[cfg(feature = "picco")]
+impl SavedMark {
+    const EMPTY: Self = Self {
+        filename: [0; 32],
+        name_len: 0,
+        title: [0; 64],
+        title_len: 0,
+        chapter: 0,
+        byte_offset: 0,
+        snippet: [0; 40],
+        snippet_len: 0,
+        is_epub: false,
+    };
+
+    fn title_str(&self) -> &str {
+        core::str::from_utf8(&self.title[..self.title_len as usize]).unwrap_or("")
+    }
+
+    fn snippet_str(&self) -> &str {
+        core::str::from_utf8(&self.snippet[..self.snippet_len as usize]).unwrap_or("")
+    }
+}
+
 pub struct HomeApp {
     state: HomeState,
     selected: usize,
@@ -127,6 +167,8 @@ pub struct HomeApp {
     needs_load_recent: bool,
 
     bm_entries: [BmListEntry; bookmarks::SLOTS],
+    #[cfg(feature = "picco")]
+    saved_marks: [SavedMark; MAX_SAVED_MARKS],
     bm_count: usize,
     bm_selected: usize,
     bm_scroll: usize,
@@ -175,6 +217,8 @@ impl HomeApp {
             recent_book_len: 0,
             needs_load_recent: false,
             bm_entries: [BmListEntry::EMPTY; bookmarks::SLOTS],
+            #[cfg(feature = "picco")]
+            saved_marks: [SavedMark::EMPTY; MAX_SAVED_MARKS],
             bm_count: 0,
             bm_selected: 0,
             bm_scroll: 0,
@@ -441,7 +485,7 @@ impl HomeApp {
     fn bm_row_height(&self) -> u16 {
         #[cfg(feature = "picco")]
         {
-            crate::apps::widgets::touch_layout::single_row_height(self.ui_fonts.body.line_height)
+            crate::apps::widgets::touch_layout::row_height(self.ui_fonts.body.line_height)
         }
         #[cfg(feature = "x4")]
         {
@@ -655,19 +699,73 @@ impl App<AppId> for HomeApp {
         }
 
         if self.needs_load_bookmarks {
-            self.bm_count = shared.bookmarks.load_all(&mut self.bm_entries);
-            let _ = shared.library.ensure_loaded(k);
-            for i in 0..self.bm_count {
-                let entry = &self.bm_entries[i];
-                let fname = &entry.filename[..entry.name_len as usize];
-                if let Some((title, len)) = shared.library.find_title(fname) {
-                    let mut tbuf = [0u8; 96];
-                    let n = (len as usize).min(96);
-                    tbuf[..n].copy_from_slice(&title[..n]);
-                    self.bm_entries[i].set_title(&tbuf[..n]);
-                } else {
-                    // inline humanize: lowercase all-upper SFN filenames
-                    humanize_bm_entry(&mut self.bm_entries[i]);
+            #[cfg(feature = "picco")]
+            {
+                let _ = shared.library.ensure_loaded(k);
+                let mut total = 0usize;
+                let mut book_marks = crate::apps::reader::marks::BookMarks::new();
+                for i in 0..shared.library.len() {
+                    if total >= MAX_SAVED_MARKS {
+                        break;
+                    }
+                    let Some(entry) = shared.library.entry(i) else {
+                        continue;
+                    };
+                    if entry.is_dir {
+                        continue;
+                    }
+                    let fname = &entry.name[..entry.name_len as usize];
+                    let dir = smol_epub::cache::dir_name_for_hash(smol_epub::cache::fnv1a(fname));
+                    book_marks.load(k, smol_epub::cache::dir_name_str(&dir));
+                    if book_marks.is_empty() {
+                        continue;
+                    }
+                    let title_bytes = entry.display_name().as_bytes();
+                    let is_epub = crate::state::library::is_epub_name(fname);
+                    for j in 0..book_marks.len() {
+                        if total >= MAX_SAVED_MARKS {
+                            break;
+                        }
+                        if let Some(m) = book_marks.get(j) {
+                            let mut sm = SavedMark::EMPTY;
+                            let nl = fname.len().min(sm.filename.len());
+                            sm.filename[..nl].copy_from_slice(&fname[..nl]);
+                            sm.name_len = nl as u8;
+                            let tl = title_bytes.len().min(sm.title.len());
+                            sm.title[..tl].copy_from_slice(&title_bytes[..tl]);
+                            sm.title_len = tl as u8;
+                            sm.chapter = m.chapter;
+                            sm.byte_offset = m.byte_offset;
+                            sm.snippet = m.snippet;
+                            sm.snippet_len = m.snippet_len;
+                            sm.is_epub = is_epub;
+                            self.saved_marks[total] = sm;
+                            total += 1;
+                        }
+                    }
+                }
+                self.bm_count = total;
+                if self.bm_selected >= self.bm_count {
+                    self.bm_selected = 0;
+                    self.bm_scroll = 0;
+                }
+            }
+            #[cfg(feature = "x4")]
+            {
+                self.bm_count = shared.bookmarks.load_all(&mut self.bm_entries);
+                let _ = shared.library.ensure_loaded(k);
+                for i in 0..self.bm_count {
+                    let entry = &self.bm_entries[i];
+                    let fname = &entry.filename[..entry.name_len as usize];
+                    if let Some((title, len)) = shared.library.find_title(fname) {
+                        let mut tbuf = [0u8; 96];
+                        let n = (len as usize).min(96);
+                        tbuf[..n].copy_from_slice(&title[..n]);
+                        self.bm_entries[i].set_title(&tbuf[..n]);
+                    } else {
+                        // inline humanize: lowercase all-upper SFN filenames
+                        humanize_bm_entry(&mut self.bm_entries[i]);
+                    }
                 }
             }
             self.needs_load_bookmarks = false;
@@ -682,7 +780,7 @@ impl App<AppId> for HomeApp {
         &mut self,
         event: ActionEvent,
         ctx: &mut AppContext,
-        _shared: &mut AppServices,
+        shared: &mut AppServices,
     ) -> Transition {
         #[cfg(feature = "picco")]
         if matches!(event, ActionEvent::Press(Action::Next | Action::Prev)) {
@@ -690,7 +788,7 @@ impl App<AppId> for HomeApp {
         }
         match self.state {
             HomeState::Menu => self.on_event_menu(event, ctx),
-            HomeState::ShowBookmarks => self.on_event_bookmarks(event, ctx),
+            HomeState::ShowBookmarks => self.on_event_bookmarks(event, ctx, shared),
         }
     }
 
@@ -808,7 +906,12 @@ impl HomeApp {
         }
     }
 
-    fn on_event_bookmarks(&mut self, event: ActionEvent, ctx: &mut AppContext) -> Transition {
+    fn on_event_bookmarks(
+        &mut self,
+        event: ActionEvent,
+        ctx: &mut AppContext,
+        shared: &mut AppServices,
+    ) -> Transition {
         match event {
             ActionEvent::Press(Action::Back) | ActionEvent::LongPress(Action::Back) => {
                 self.state = HomeState::Menu;
@@ -888,8 +991,18 @@ impl HomeApp {
 
             ActionEvent::Press(Action::Select) => {
                 if self.bm_count > 0 && self.bm_selected < self.bm_count {
-                    let slot = &self.bm_entries[self.bm_selected];
-                    ctx.set_message(&slot.filename[..slot.name_len as usize]);
+                    #[cfg(feature = "picco")]
+                    {
+                        let mark = &self.saved_marks[self.bm_selected];
+                        shared.pending_jump = Some((mark.chapter, mark.byte_offset));
+                        ctx.set_message(&mark.filename[..mark.name_len as usize]);
+                    }
+                    #[cfg(feature = "x4")]
+                    {
+                        let _ = shared;
+                        let slot = &self.bm_entries[self.bm_selected];
+                        ctx.set_message(&slot.filename[..slot.name_len as usize]);
+                    }
                     self.state = HomeState::Menu;
                     Transition::Push(AppId::Reader)
                 } else {
@@ -906,13 +1019,6 @@ impl HomeApp {
     #[cfg(feature = "picco")]
     fn draw_menu(&self, strip: &mut StripBuffer) {
         use crate::apps::widgets::touch_ui;
-        touch_ui::text(
-            strip,
-            Region::new(24, 16, 180, 24),
-            "pulp-os",
-            fonts::chrome_font(),
-            Alignment::CenterLeft,
-        );
         for i in 0..self.item_count {
             let rect = self.item_regions[i];
             if !rect.intersects(strip.logical_window()) {
@@ -1074,9 +1180,10 @@ impl HomeApp {
             );
             return;
         }
+        let body_h = self.ui_fonts.body.line_height;
         for i in 0..visible.min(self.bm_count.saturating_sub(self.bm_scroll)) {
             let idx = self.bm_scroll + i;
-            let entry = &self.bm_entries[idx];
+            let mark = &self.saved_marks[idx];
             let rect = self.bm_row_region(i);
             if !rect.intersects(strip.logical_window()) {
                 continue;
@@ -1092,22 +1199,34 @@ impl HomeApp {
                     fg,
                 );
             }
+            let top = rect.y + rect.h.saturating_sub(body_h + 22) / 2;
+            let title_w = if mark.is_epub { 340 } else { 420 };
             touch_ui::text_fg(
                 strip,
-                Region::new(36, rect.y, 340, rect.h),
-                entry.display_name(),
+                Region::new(36, top, title_w, body_h),
+                mark.title_str(),
                 self.ui_fonts.body,
                 Alignment::CenterLeft,
                 fg,
             );
-            let mut detail = crate::ui::StackFmt::<16>::new();
-            let _ = write!(detail, "Ch {}", entry.chapter + 1);
+            if mark.is_epub {
+                let mut detail = crate::ui::StackFmt::<16>::new();
+                let _ = write!(detail, "Ch {}", mark.chapter + 1);
+                touch_ui::text_fg(
+                    strip,
+                    Region::new(380, top, 76, body_h),
+                    detail.as_str(),
+                    fonts::chrome_font(),
+                    Alignment::CenterRight,
+                    fg,
+                );
+            }
             touch_ui::text_fg(
                 strip,
-                Region::new(380, rect.y, 76, rect.h),
-                detail.as_str(),
+                Region::new(36, top + body_h + 2, 420, 20),
+                mark.snippet_str(),
                 fonts::chrome_font(),
-                Alignment::CenterRight,
+                Alignment::CenterLeft,
                 fg,
             );
         }

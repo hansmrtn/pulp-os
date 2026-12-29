@@ -84,15 +84,61 @@ impl InputHw {
         let now = esp_hal::time::Instant::now()
             .duration_since_epoch()
             .as_millis();
-        self.peripherals.frontlight.poll(
-            &mut self.peripherals.bus,
-            self.peripherals.switch.is_low(),
-            now,
-        )
+        let switch_on = if self.peripherals.switch_inverts {
+            true
+        } else {
+            self.peripherals.switch.is_low()
+        };
+        self.peripherals
+            .frontlight
+            .poll(&mut self.peripherals.bus, switch_on, now)
+    }
+
+    pub fn poll_switch(&mut self) -> Option<bool> {
+        if self.peripherals.sleeping || !self.peripherals.switch_inverts {
+            return None;
+        }
+        let now = esp_hal::time::Instant::now()
+            .duration_since_epoch()
+            .as_millis();
+        let on = self
+            .peripherals
+            .invert_switch
+            .update(self.peripherals.switch.is_low(), now);
+        if self.peripherals.last_invert_switch != Some(on) {
+            self.peripherals.last_invert_switch = Some(on);
+            Some(on)
+        } else {
+            None
+        }
+    }
+
+    pub fn set_switch_inverts(&mut self, inverts: bool) {
+        if self.peripherals.switch_inverts != inverts {
+            self.peripherals.switch_inverts = inverts;
+            if inverts {
+                let on = self.peripherals.switch.is_low();
+                self.peripherals.invert_switch =
+                    crate::drivers::frontlight_switch::SwitchDebouncer::new(on);
+                // Leave last_invert_switch synced to current position so enabling
+                // the setting doesn't unexpectedly flip the screen until toggled.
+                self.peripherals.last_invert_switch = Some(on);
+            }
+        }
     }
 
     pub fn set_frontlight(&mut self, levels: crate::drivers::light_levels::LightLevels) {
         self.peripherals.frontlight.set_levels(levels);
+    }
+
+    pub fn read_clock_utc(&mut self) -> Option<crate::drivers::rtc_clock::ClockTime> {
+        crate::drivers::rtc_clock::read_utc(&mut self.peripherals.bus)
+    }
+
+    pub fn write_clock_utc(&mut self, time: crate::drivers::rtc_clock::ClockTime) {
+        if let Err(e) = crate::drivers::rtc_clock::write_utc(&mut self.peripherals.bus, time) {
+            log::warn!("Picco: RTC write failed: {:?}", e);
+        }
     }
 
     // The light stays lit through deep sleep unless told otherwise, so a
@@ -114,6 +160,9 @@ struct PiccoPeripherals {
     enabled: bool,
     switch: Input<'static>,
     frontlight: crate::drivers::frontlight::Frontlight,
+    switch_inverts: bool,
+    invert_switch: crate::drivers::frontlight_switch::SwitchDebouncer,
+    last_invert_switch: Option<bool>,
     sleeping: bool,
     charge_state: Option<ChargeState>,
 }
@@ -298,6 +347,9 @@ impl Board {
             enabled: false,
             switch,
             frontlight: crate::drivers::frontlight::Frontlight::new(switch_on),
+            switch_inverts: false,
+            invert_switch: crate::drivers::frontlight_switch::SwitchDebouncer::new(switch_on),
+            last_invert_switch: Some(switch_on),
             sleeping: false,
             charge_state: None,
         };

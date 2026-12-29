@@ -353,6 +353,10 @@ impl super::Kernel {
         if let Some(reading) = tasks::BATTERY.try_take() {
             self.battery = reading;
         }
+        #[cfg(feature = "picco")]
+        if let Some(clock) = tasks::CLOCK_UTC.try_take() {
+            self.clock_utc = clock;
+        }
 
         if tasks::SD_CHECK_DUE.try_take().is_some() {
             let was_ok = self.sd_ok;
@@ -645,8 +649,14 @@ impl super::Kernel {
             }
 
             let event = {
-                let mut handle = super::KernelHandle::new(&self.sd, self.sd_ok, self.battery)
-                    .while_display_busy();
+                let mut handle = super::KernelHandle::new(
+                    &self.sd,
+                    self.sd_ok,
+                    self.battery,
+                    #[cfg(feature = "picco")]
+                    self.clock_utc,
+                )
+                .while_display_busy();
                 let work = async {
                     app_mgr.run_background(&mut handle).await;
                     // idle background work returns at once; let other tasks run

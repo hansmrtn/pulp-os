@@ -139,6 +139,18 @@ impl LibraryIndex {
         self.valid = false;
     }
 
+    pub fn len(&self) -> usize {
+        self.count
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    pub fn entry(&self, idx: usize) -> Option<&DirEntry> {
+        (idx < self.count).then(|| &self.entries[idx])
+    }
+
     pub fn clear_titles(&mut self, k: &mut KernelHandle<'_>) {
         let _ = k.write_app_data(TITLES_FILE, &[]);
         self.valid = false;

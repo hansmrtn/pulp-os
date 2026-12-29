@@ -59,6 +59,7 @@ pub struct StripBuffer {
     row_bytes: u16,
     #[cfg(feature = "picco")]
     antialias: bool,
+    inverted: bool,
 }
 
 impl StripBuffer {
@@ -79,12 +80,28 @@ impl StripBuffer {
             row_bytes: (WIDTH / 8),
             #[cfg(feature = "picco")]
             antialias: false,
+            inverted: false,
         }
     }
 
     #[cfg(feature = "picco")]
     pub fn set_antialias(&mut self, enabled: bool) {
         self.antialias = enabled;
+    }
+
+    pub fn set_inverted(&mut self, enabled: bool) {
+        self.inverted = enabled;
+    }
+
+    pub fn is_inverted(&self) -> bool {
+        self.inverted
+    }
+
+    pub fn invert(&mut self) {
+        let total = self.row_bytes as usize * self.win_h as usize;
+        for byte in &mut self.buf[..total] {
+            *byte = !*byte;
+        }
     }
 
     #[cfg(feature = "picco")]

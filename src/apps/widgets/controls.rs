@@ -67,30 +67,41 @@ impl ControlPanel {
                 if self.has_previous_chapter {
                     self.draw_action(
                         strip,
-                        Region::new(24, CHAPTER_ROW_Y, 144, ACTION_H),
+                        Region::new(16, CHAPTER_ROW_Y, 112, ACTION_H),
                         "< Prev",
                         None,
-                        Alignment::CenterLeft,
+                        Alignment::Center,
                         ControlAction::PreviousChapter,
                     );
                 }
                 if self.has_contents {
-                    self.draw_action(
+                    self.draw_tile(
                         strip,
-                        Region::new(168, CHAPTER_ROW_Y, 144, ACTION_H),
+                        Region::new(128, CHAPTER_ROW_Y, 112, ACTION_H),
                         "Contents",
-                        None,
-                        Alignment::Center,
+                        &icons::LIST,
                         ControlAction::Contents,
                     );
                 }
+                let (bm_label, bm_icon) = if self.page_bookmarked {
+                    ("Saved", &icons::BOOKMARK_FILLED)
+                } else {
+                    ("Bookmark", &icons::BOOKMARK_OUTLINE)
+                };
+                self.draw_tile(
+                    strip,
+                    Region::new(240, CHAPTER_ROW_Y, 112, ACTION_H),
+                    bm_label,
+                    bm_icon,
+                    ControlAction::Bookmark,
+                );
                 if self.has_next_chapter {
                     self.draw_action(
                         strip,
-                        Region::new(312, CHAPTER_ROW_Y, 144, ACTION_H),
+                        Region::new(352, CHAPTER_ROW_Y, 112, ACTION_H),
                         "Next >",
                         None,
-                        Alignment::CenterRight,
+                        Alignment::Center,
                         ControlAction::NextChapter,
                     );
                 }
@@ -98,18 +109,47 @@ impl ControlPanel {
         }
 
         let utility_y = self.utility_y();
-        let utilities: [(&str, Option<&[u8; 32]>, ControlAction); 4] = [
-            ("Files", Some(&icons::BOOK), ControlAction::Books),
-            ("Settings", None, ControlAction::Settings),
-            ("Refresh", Some(&icons::REFRESH), ControlAction::Refresh),
-            ("Sleep", Some(&icons::MOON), ControlAction::Sleep),
+        let invert_label = if settings.inverted { "Light" } else { "Dark" };
+        let utilities: [(&str, &[u8; 32], ControlAction); 5] = [
+            ("Files", &icons::BOOK, ControlAction::Books),
+            (invert_label, &icons::INVERT, ControlAction::Invert),
+            ("Refresh", &icons::REFRESH, ControlAction::Refresh),
+            ("Settings", &icons::GEAR, ControlAction::Settings),
+            ("Sleep", &icons::MOON, ControlAction::Sleep),
         ];
         for (i, (label, icon, action)) in utilities.iter().enumerate() {
-            let rect = Region::new(16 + i as u16 * 112, utility_y, 112, ACTION_H);
-            self.draw_action(strip, rect, label, *icon, Alignment::Center, *action);
+            let rect = Region::new(10 + i as u16 * 92, utility_y, 92, ACTION_H);
+            self.draw_tile(strip, rect, label, icon, *action);
         }
 
         touch_ui::rule(strip, 0, panel.h - 1, panel.w);
+    }
+
+    fn draw_tile(
+        &self,
+        strip: &mut StripBuffer,
+        rect: Region,
+        label: &str,
+        icon: &[u8; 32],
+        action: ControlAction,
+    ) {
+        if !rect.intersects(strip.logical_window()) {
+            return;
+        }
+        let pressed = self.pressed == Some(ControlHit::Action(action));
+        let highlight = Region::new(rect.x + 2, rect.y + 2, rect.w - 4, rect.h - 4);
+        let fg = touch_ui::press_highlight(strip, highlight, pressed);
+        let icon_x = rect.x as i32 + (rect.w as i32 - icons::ICON_SIZE as i32) / 2;
+        let icon_y = rect.y as i32 + 6;
+        icons::draw(strip, icon, icon_x, icon_y, !pressed);
+        touch_ui::text_fg(
+            strip,
+            Region::new(rect.x + 2, rect.y + 24, rect.w - 4, rect.h - 24),
+            label,
+            fonts::chrome_font(),
+            Alignment::Center,
+            fg,
+        );
     }
 
     fn draw_action(

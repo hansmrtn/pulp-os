@@ -6,11 +6,13 @@ pub mod charger;
 #[cfg(feature = "picco")]
 pub mod frontlight;
 #[cfg(feature = "picco")]
-mod frontlight_switch;
+pub(crate) mod frontlight_switch;
 pub mod input;
 pub mod input_event;
 #[cfg(feature = "picco")]
 pub mod light_levels;
+#[cfg(feature = "picco")]
+pub mod rtc_clock;
 pub mod sdcard;
 pub mod ssd1677;
 #[cfg(feature = "picco")]

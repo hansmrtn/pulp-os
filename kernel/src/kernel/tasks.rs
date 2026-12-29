@@ -29,6 +29,16 @@ pub static FRONTLIGHT_LEVELS: Signal<
     CriticalSectionRawMutex,
     crate::drivers::light_levels::LightLevels,
 > = Signal::new();
+#[cfg(feature = "picco")]
+pub static SWITCH_INVERTS: Signal<CriticalSectionRawMutex, bool> = Signal::new();
+#[cfg(feature = "picco")]
+pub static CLOCK_UTC: Signal<
+    CriticalSectionRawMutex,
+    Option<crate::drivers::rtc_clock::ClockTime>,
+> = Signal::new();
+#[cfg(feature = "picco")]
+pub static SET_CLOCK_UTC: Signal<CriticalSectionRawMutex, crate::drivers::rtc_clock::ClockTime> =
+    Signal::new();
 
 #[embassy_executor::task]
 pub async fn input_task(mut input: InputDriver) -> ! {
@@ -48,6 +58,17 @@ pub async fn input_task(mut input: InputDriver) -> ! {
         #[cfg(feature = "picco")]
         if let Some(levels) = FRONTLIGHT_LEVELS.try_take() {
             input.set_frontlight(levels);
+        }
+
+        #[cfg(feature = "picco")]
+        if let Some(inverts) = SWITCH_INVERTS.try_take() {
+            input.set_switch_inverts(inverts);
+        }
+
+        #[cfg(feature = "picco")]
+        if let Some(utc) = SET_CLOCK_UTC.try_take() {
+            input.write_clock_utc(utc);
+            CLOCK_UTC.signal(Some(utc));
         }
 
         #[cfg(feature = "picco")]
@@ -72,6 +93,8 @@ pub async fn input_task(mut input: InputDriver) -> ! {
         if Instant::now() >= next_battery_read {
             let reading = input.read_battery();
             BATTERY.signal(reading);
+            #[cfg(feature = "picco")]
+            CLOCK_UTC.signal(input.read_clock_utc());
             let secs = if reading.is_empty() {
                 timing::BATTERY_LOW_INTERVAL_SECS
             } else {

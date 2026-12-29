@@ -124,6 +124,8 @@ pub struct AppManager {
     opening_from_home: bool,
     #[cfg(feature = "picco")]
     home_spinner: u8,
+    #[cfg(feature = "picco")]
+    last_switch_invert: Option<bool>,
 }
 
 impl AppManager {
@@ -167,6 +169,8 @@ impl AppManager {
             opening_from_home: false,
             #[cfg(feature = "picco")]
             home_spinner: 0,
+            #[cfg(feature = "picco")]
+            last_switch_invert: None,
         }
     }
 
@@ -217,6 +221,14 @@ impl AppManager {
     pub fn sync_button_config(&mut self) {
         let swap = self.shared.settings.system_settings().swap_buttons;
         self.mapper.set_swap(swap);
+        #[cfg(feature = "picco")]
+        {
+            let switch_invert = self.shared.settings.system_settings().switch_invert;
+            if self.last_switch_invert != Some(switch_invert) {
+                self.last_switch_invert = Some(switch_invert);
+                crate::kernel::tasks::SWITCH_INVERTS.signal(switch_invert);
+            }
+        }
         #[cfg(feature = "x4")]
         if self.bumps.set_swap(swap) {
             // labels changed, need to redraw the button bar
@@ -382,6 +394,16 @@ impl AppManager {
                         .mark_dirty(crate::apps::widgets::controls::region(
                             crate::apps::widgets::control_input::BRIGHTNESS_REGION,
                         ));
+                }
+                return Transition::None;
+            }
+            Event::SwitchChanged(on) => {
+                let settings = self.shared.settings.system_settings_mut();
+                if settings.switch_invert && settings.inverted != on {
+                    settings.inverted = on;
+                    self.shared.settings.mark_dirty();
+                    self.controls_save_pending = true;
+                    self.request_full_redraw();
                 }
                 return Transition::None;
             }
@@ -633,6 +655,7 @@ impl AppManager {
         let reading = self.active() == AppId::Reader && self.reader.is_reading();
         self.controls.reading = reading;
         self.controls.has_contents = reading && self.reader.has_contents();
+        self.controls.page_bookmarked = reading && self.reader.is_current_page_bookmarked();
         let (previous, next) = self.reader.chapter_controls();
         self.controls.has_previous_chapter = reading && previous;
         self.controls.has_next_chapter = reading && next;
@@ -746,6 +769,19 @@ impl AppManager {
                     };
                     self.reader
                         .on_quick_trigger(id, &mut self.launcher.ctx, self.shared);
+                }
+                ControlAction::Bookmark => {
+                    self.reader.toggle_page_bookmark();
+                    self.close_controls();
+                    self.launcher.ctx.mark_dirty(Self::SCREEN_REGION);
+                }
+                ControlAction::Invert => {
+                    let settings = self.shared.settings.system_settings_mut();
+                    settings.inverted = !settings.inverted;
+                    self.shared.settings.mark_dirty();
+                    self.controls_save_pending = true;
+                    self.close_controls();
+                    self.request_full_redraw();
                 }
                 ControlAction::Refresh => {
                     self.close_controls();
@@ -955,10 +991,22 @@ impl AppManager {
         self.save_controls(k);
         let active = self.launcher.active();
         #[cfg(feature = "picco")]
-        if self.battery.update(k.battery()) && active == AppId::Home && !self.home.is_history() {
-            self.launcher
-                .ctx
-                .mark_dirty(crate::apps::widgets::battery_status::REGION);
+        {
+            if self.battery.update(k.battery()) && active == AppId::Home && !self.home.is_history()
+            {
+                self.launcher
+                    .ctx
+                    .mark_dirty(crate::apps::widgets::battery_status::REGION);
+            }
+            let tz = self.shared.settings.system_settings().tz_offset;
+            if self.battery.update_clock(k.clock_utc(), tz)
+                && active == AppId::Home
+                && !self.home.is_history()
+            {
+                self.launcher
+                    .ctx
+                    .mark_dirty(crate::apps::widgets::battery_status::CLOCK_REGION);
+            }
         }
         with_app!(active, self, |app| {
             app.background(&mut self.launcher.ctx, self.shared, k).await
@@ -999,8 +1047,10 @@ impl AppManager {
     }
 
     pub fn draw(&self, strip: &mut StripBuffer) {
+        let inverted = self.shared.settings.system_settings().inverted;
+        strip.set_inverted(inverted);
         #[cfg(feature = "picco")]
-        strip.set_antialias(self.shared.settings.system_settings().anti_alias);
+        strip.set_antialias(self.shared.settings.system_settings().anti_alias && !inverted);
         let active = self.launcher.active();
         #[cfg(feature = "picco")]
         let cover_opening = active == AppId::Reader
@@ -1074,6 +1124,9 @@ impl AppManager {
             self.book_options.draw(strip, self.files.selected_title());
             self.controls
                 .draw(strip, self.shared.settings.system_settings());
+        }
+        if inverted {
+            strip.invert();
         }
     }
 
@@ -1214,6 +1267,10 @@ impl AppLayer for AppManager {
     }
 
     fn needs_special_mode(&self) -> bool {
+        #[cfg(feature = "picco")]
+        if self.settings.has_wifi_sync_request() {
+            return true;
+        }
         self.launcher.active() == AppId::Upload
     }
 
@@ -1229,6 +1286,27 @@ impl AppLayer for AppManager {
         // first) and tears down the radio stack before returning.  The
         // peripheral is not accessed again until the next upload session.
         let wifi = unsafe { esp_hal::peripherals::WIFI::steal() };
+
+        #[cfg(feature = "picco")]
+        if self.settings.take_wifi_sync_request() {
+            let exit = crate::apps::upload::run_ntp_sync(
+                epd,
+                strip,
+                delay,
+                wifi,
+                self.shared.settings.wifi_config(),
+                self.shared.settings.system_settings().ui_font_size_idx,
+            )
+            .await;
+            return match exit {
+                crate::apps::upload::UploadExit::Sleep => {
+                    self.sleep_requested = true;
+                    Transition::None
+                }
+                crate::apps::upload::UploadExit::Home => Transition::Home,
+                crate::apps::upload::UploadExit::Back => Transition::None,
+            };
+        }
 
         #[cfg(feature = "picco")]
         strip.set_antialias(self.shared.settings.system_settings().anti_alias);

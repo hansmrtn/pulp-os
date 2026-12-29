@@ -100,6 +100,10 @@ impl InputDriver {
             self.queue.push(Event::FrontlightChanged(on));
         }
         #[cfg(feature = "picco")]
+        if let Some(on) = self.hw.poll_switch() {
+            self.queue.push(Event::SwitchChanged(on));
+        }
+        #[cfg(feature = "picco")]
         if let Some(event) = self.hw.poll_touch() {
             self.queue.push(Event::Touch(event));
         }
@@ -210,6 +214,21 @@ impl InputDriver {
     #[cfg(feature = "picco")]
     pub fn set_frontlight(&mut self, levels: super::light_levels::LightLevels) {
         self.hw.set_frontlight(levels);
+    }
+
+    #[cfg(feature = "picco")]
+    pub fn set_switch_inverts(&mut self, inverts: bool) {
+        self.hw.set_switch_inverts(inverts);
+    }
+
+    #[cfg(feature = "picco")]
+    pub fn read_clock_utc(&mut self) -> Option<super::rtc_clock::ClockTime> {
+        self.hw.read_clock_utc()
+    }
+
+    #[cfg(feature = "picco")]
+    pub fn write_clock_utc(&mut self, time: super::rtc_clock::ClockTime) {
+        self.hw.write_clock_utc(time);
     }
 
     #[cfg(feature = "picco")]
