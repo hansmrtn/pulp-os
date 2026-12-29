@@ -434,7 +434,167 @@ impl StripBuffer {
         }
     }
 
+    #[cfg(feature = "picco")]
+    fn set_gray_physical_inverted(&mut self, px: u16, py: u16, level: u8) {
+        if px < self.win_x
+            || px >= self.win_x + self.win_w
+            || py < self.win_y
+            || py >= self.win_y + self.win_h
+        {
+            return;
+        }
+        let local_x = (px - self.win_x) as usize;
+        let local_y = (py - self.win_y) as usize;
+        let idx = (local_x / 8) + (local_y * self.row_bytes as usize);
+        let mask = 1u8 << (7 - (local_x & 7));
+        let inv = !mask;
+        // After strip.invert() flips buf, level 0 becomes white (buf=1) and
+        // levels 1..=3 become inked (buf=0) with identical gray_hi/gray_lo codes.
+        if level == 0 {
+            self.buf[idx] &= inv;
+            self.gray_hi[idx] &= inv;
+            self.gray_lo[idx] &= inv;
+            return;
+        }
+        self.buf[idx] |= mask;
+        match level {
+            1 => {
+                self.gray_hi[idx] |= mask;
+                self.gray_lo[idx] &= inv;
+                self.has_gray = true;
+            }
+            2 => {
+                self.gray_hi[idx] &= inv;
+                self.gray_lo[idx] |= mask;
+                self.has_gray = true;
+            }
+            _ => {
+                self.gray_hi[idx] &= inv;
+                self.gray_lo[idx] &= inv;
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
+    #[cfg(feature = "picco")]
+    pub fn blit_2bpp(
+        &mut self,
+        pixels: &[u8],
+        w: usize,
+        h: usize,
+        stride: usize,
+        gx: i32,
+        gy: i32,
+        pre_invert: bool,
+    ) {
+        if w == 0 || h == 0 || stride * h > pixels.len() {
+            return;
+        }
+        if matches!(self.rotation, Rotation::Deg270) {
+            self.blit_2bpp_270(pixels, w, h, stride, gx, gy, pre_invert);
+            return;
+        }
+        let log = self.logical_window();
+        let x0 = (log.x as i32 - gx).max(0) as usize;
+        let x1 = ((log.x + log.w) as i32 - gx).min(w as i32).max(0) as usize;
+        let y0 = (log.y as i32 - gy).max(0) as usize;
+        let y1 = ((log.y + log.h) as i32 - gy).min(h as i32).max(0) as usize;
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        for y in y0..y1 {
+            let row = y * stride;
+            let ly = (gy + y as i32) as u16;
+            for x in x0..x1 {
+                let shift = 6 - ((x & 3) * 2);
+                let level = (pixels[row + (x >> 2)] >> shift) & 3;
+                let (px, py) = self.to_physical((gx + x as i32) as u16, ly);
+                if pre_invert {
+                    self.set_gray_physical_inverted(px, py, level);
+                } else if level == 0 {
+                    self.set_pixel_physical(px, py, false);
+                } else {
+                    self.set_gray_physical(px, py, level);
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "picco")]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn blit_2bpp_270(
+        &mut self,
+        pixels: &[u8],
+        w: usize,
+        h: usize,
+        stride: usize,
+        gx: i32,
+        gy: i32,
+        pre_invert: bool,
+    ) {
+        let wx = self.win_x as i32;
+        let wy = self.win_y as i32;
+        let wx2 = wx + self.win_w as i32;
+        let wy2 = wy + self.win_h as i32;
+        let rb = self.row_bytes as usize;
+
+        let y0 = (wx - gy).clamp(0, h as i32) as usize;
+        let y1 = (wx2 - gy).clamp(0, h as i32) as usize;
+        if y0 >= y1 {
+            return;
+        }
+        let x0 = (HEIGHT as i32 - gx - wy2).clamp(0, w as i32) as usize;
+        let x1 = (HEIGHT as i32 - gx - wy).clamp(0, w as i32) as usize;
+        if x0 >= x1 {
+            return;
+        }
+
+        let base_buf_y = (HEIGHT as i32 - 1 - gx - wy) as usize;
+        let y_bias = gy - wx;
+        let mut any_gray = self.has_gray;
+
+        for x in x0..x1 {
+            let dst_row = (base_buf_y - x) * rb;
+            let dst_buf = &mut self.buf[dst_row..dst_row + rb];
+            let dst_hi = &mut self.gray_hi[dst_row..dst_row + rb];
+            let dst_lo = &mut self.gray_lo[dst_row..dst_row + rb];
+            let src_col = x >> 2;
+            let src_shift = 6 - ((x & 3) * 2);
+
+            for y in y0..y1 {
+                let level = (pixels[y * stride + src_col] >> src_shift) & 3;
+                let buf_x = (y_bias + y as i32) as usize;
+                let col = buf_x >> 3;
+                let mask = 1u8 << (7 - (buf_x & 7));
+                let inv = !mask;
+                let ink_bit = (level == 0) ^ pre_invert;
+                if ink_bit {
+                    dst_buf[col] |= mask;
+                } else {
+                    dst_buf[col] &= inv;
+                }
+                match level {
+                    1 => {
+                        dst_hi[col] |= mask;
+                        dst_lo[col] &= inv;
+                        any_gray = true;
+                    }
+                    2 => {
+                        dst_hi[col] &= inv;
+                        dst_lo[col] |= mask;
+                        any_gray = true;
+                    }
+                    _ => {
+                        dst_hi[col] &= inv;
+                        dst_lo[col] &= inv;
+                    }
+                }
+            }
+        }
+        self.has_gray = any_gray;
+    }
+
     pub fn blit_1bpp(
         &mut self,
         bitmaps: &[u8],

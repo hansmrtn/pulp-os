@@ -1,6 +1,7 @@
 pub mod action;
 pub mod battery;
 pub mod button;
+pub mod caps;
 pub mod layout;
 #[cfg(feature = "x4")]
 pub mod raw_gpio;

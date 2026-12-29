@@ -127,6 +127,34 @@ impl RetainedFrame {
         changed_bytes
     }
 
+    // Encode one chunk for the single-pass 4-gray full-screen waveform
+    // (`00`=black, `01`=dark gray, `10`=light gray, `11`=white) and record
+    // the gray planes as already shown so no second pass is needed.
+    #[inline(never)]
+    pub fn pack_full_gray(
+        &mut self,
+        start: usize,
+        new: &[u8],
+        gray: Option<(&[u8], &[u8])>,
+        out: &mut [u8],
+    ) {
+        let range = start..start + new.len();
+        let bw = &mut self.bw[range.clone()];
+        let shown_hi = &mut self.shown_hi[range.clone()];
+        let shown_lo = &mut self.shown_lo[range.clone()];
+        let pending_hi = &mut self.pending_hi[range.clone()];
+        let pending_lo = &mut self.pending_lo[range];
+        pending_hi.fill(0);
+        pending_lo.fill(0);
+        for (i, &new) in new.iter().enumerate() {
+            let (hi, lo) = gray.map_or((0, 0), |(hi, lo)| (hi[i], lo[i]));
+            bw[i] = new;
+            shown_hi[i] = hi;
+            shown_lo[i] = lo;
+            out[i * 2..i * 2 + 2].copy_from_slice(&pack_pixels(new | hi, new | lo));
+        }
+    }
+
     // Encode one chunk of the gray pass and record it as shown.
     pub fn pack_gray(&mut self, start: usize, out: &mut [u8]) {
         for (i, pair) in out.chunks_exact_mut(2).enumerate() {
@@ -174,6 +202,22 @@ mod tests {
                 assert_eq!(pack_pixels(old, new), expected.to_be_bytes());
             }
         }
+    }
+
+    #[test]
+    fn full_gray_packs_all_four_levels_in_one_pass() {
+        let mut frame = frame();
+        let mut out = [0; 2];
+        // bit 7 = white (new=1), bit 6 = light gray (hi=1), bit 5 = dark gray (lo=1), bit 4 = black
+        frame.begin();
+        frame.pack_full_gray(0, &[0x80], Some((&[0x40], &[0x20])), &mut out);
+        assert_eq!(out, pack_pixels(0xc0, 0xa0));
+        assert!(!frame.gray_pending());
+        // Follow-up partial with identical pixels must see zero changes.
+        frame.begin();
+        let changed = frame.pack(0, &[0x80], Some((&[0x40], &[0x20])), false, &mut out);
+        assert_eq!(changed, 0);
+        assert!(!frame.gray_pending());
     }
 
     #[test]

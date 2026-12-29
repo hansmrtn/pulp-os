@@ -1102,7 +1102,7 @@ fn request_authorized(headers: &[u8], expected: u32) -> bool {
 }
 
 #[cfg(feature = "picco")]
-pub(crate) async fn run_ntp_sync(
+pub(super) async fn run_ntp_sync(
     epd: &mut Epd,
     strip: &mut StripBuffer,
     delay: &mut Delay,

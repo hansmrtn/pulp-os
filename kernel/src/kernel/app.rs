@@ -561,6 +561,9 @@ pub trait AppLayer {
     // system configuration
     fn sleep_timeout(&self) -> u16;
     fn ghost_clear_every(&self) -> u32;
+    fn is_inverted(&self) -> bool {
+        false
+    }
 
     // boot-time init: load settings, populate caches, enter first app
     fn load_eager_settings(&mut self, k: &mut KernelHandle<'_>);

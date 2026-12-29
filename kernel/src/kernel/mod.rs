@@ -12,6 +12,7 @@ pub mod input_events;
 pub mod resource;
 pub mod rtc_session;
 pub mod scheduler;
+mod sleep_art;
 pub mod tasks;
 pub mod timing;
 pub mod wake;

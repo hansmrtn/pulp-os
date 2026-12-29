@@ -109,10 +109,8 @@ pub struct AppManager {
     pub bumps: &'static mut ButtonFeedback,
 
     pub mapper: ButtonMapper,
-    #[cfg(feature = "picco")]
     controls: crate::apps::widgets::control_input::ControlPanel,
     sleep_requested: bool,
-    #[cfg(feature = "picco")]
     controls_save_pending: bool,
     #[cfg(feature = "picco")]
     book_options: crate::apps::widgets::book_options::BookOptions,
@@ -154,10 +152,8 @@ impl AppManager {
             #[cfg(feature = "x4")]
             bumps,
             mapper,
-            #[cfg(feature = "picco")]
             controls: Default::default(),
             sleep_requested: false,
-            #[cfg(feature = "picco")]
             controls_save_pending: false,
             #[cfg(feature = "picco")]
             book_options: Default::default(),
@@ -423,22 +419,16 @@ impl AppManager {
             }
             return Transition::None;
         }
-        #[cfg(feature = "picco")]
         if self.controls.open {
-            if matches!(event, ActionEvent::Press(Action::Back | Action::Menu)) {
-                self.close_controls();
-            }
-            return Transition::None;
+            let result = self.controls.on_action(event);
+            return self.apply_control_result(result);
         }
         if self.quick_menu.open {
             return self.handle_quick_menu(event);
         }
 
         if matches!(event, ActionEvent::Press(Action::Menu)) {
-            #[cfg(feature = "picco")]
             self.open_controls();
-            #[cfg(feature = "x4")]
-            self.show_app_menu();
             return Transition::None;
         }
 
@@ -627,14 +617,6 @@ impl AppManager {
         }
     }
 
-    #[cfg(feature = "x4")]
-    fn show_app_menu(&mut self) {
-        let active = self.active();
-        let actions: &[_] = with_app!(active, self, |app| app.quick_actions());
-        self.quick_menu.show(actions);
-        self.launcher.ctx.mark_dirty(self.quick_menu.region());
-    }
-
     #[cfg(feature = "picco")]
     fn sync_frontlight(&self) {
         let settings = self.shared.settings.system_settings();
@@ -644,14 +626,7 @@ impl AppManager {
         });
     }
 
-    #[cfg(feature = "picco")]
     fn open_controls(&mut self) {
-        let settings = self.shared.settings.system_settings();
-        self.controls
-            .show(crate::drivers::light_levels::LightLevels {
-                brightness: settings.brightness,
-                warmth: settings.warmth,
-            });
         let reading = self.active() == AppId::Reader && self.reader.is_reading();
         self.controls.reading = reading;
         self.controls.has_contents = reading && self.reader.has_contents();
@@ -659,6 +634,17 @@ impl AppManager {
         let (previous, next) = self.reader.chapter_controls();
         self.controls.has_previous_chapter = reading && previous;
         self.controls.has_next_chapter = reading && next;
+        #[cfg(feature = "picco")]
+        {
+            let settings = self.shared.settings.system_settings();
+            self.controls
+                .show(crate::drivers::light_levels::LightLevels {
+                    brightness: settings.brightness,
+                    warmth: settings.warmth,
+                });
+        }
+        #[cfg(feature = "x4")]
+        self.controls.show_buttons();
         self.launcher
             .ctx
             .mark_dirty(crate::apps::widgets::controls::region(
@@ -666,7 +652,6 @@ impl AppManager {
             ));
     }
 
-    #[cfg(feature = "picco")]
     fn close_controls(&mut self) {
         let rect = self.controls.panel_rect();
         self.controls.open = false;
@@ -677,14 +662,11 @@ impl AppManager {
             .mark_dirty(crate::apps::widgets::controls::region(rect));
     }
 
-    #[cfg(feature = "picco")]
     fn apply_control_result(
         &mut self,
         result: crate::apps::widgets::control_input::ControlResult,
     ) -> Transition {
-        use crate::apps::widgets::control_input::{
-            BRIGHTNESS_REGION, ControlAction, ControlResult, WARMTH_REGION,
-        };
+        use crate::apps::widgets::control_input::{ControlAction, ControlResult};
         match result {
             ControlResult::None => {}
             ControlResult::Close => self.close_controls(),
@@ -697,25 +679,32 @@ impl AppManager {
                 brightness,
                 finished,
             } => {
-                let levels = self.controls.levels;
-                let settings = self.shared.settings.system_settings_mut();
-                if settings.brightness != levels.brightness || settings.warmth != levels.warmth {
-                    settings.brightness = levels.brightness;
-                    settings.warmth = levels.warmth;
-                    self.shared.settings.mark_dirty();
-                    self.sync_frontlight();
+                #[cfg(feature = "picco")]
+                {
+                    use crate::apps::widgets::control_input::{BRIGHTNESS_REGION, WARMTH_REGION};
+                    let levels = self.controls.levels;
+                    let settings = self.shared.settings.system_settings_mut();
+                    if settings.brightness != levels.brightness || settings.warmth != levels.warmth
+                    {
+                        settings.brightness = levels.brightness;
+                        settings.warmth = levels.warmth;
+                        self.shared.settings.mark_dirty();
+                        self.sync_frontlight();
+                    }
+                    let region = crate::apps::widgets::controls::region(if brightness {
+                        BRIGHTNESS_REGION
+                    } else {
+                        WARMTH_REGION
+                    });
+                    if finished {
+                        self.controls_save_pending = true;
+                        self.launcher.ctx.mark_dirty(region);
+                    } else {
+                        self.launcher.ctx.mark_dirty_coalesced_for(region, 80);
+                    }
                 }
-                let region = crate::apps::widgets::controls::region(if brightness {
-                    BRIGHTNESS_REGION
-                } else {
-                    WARMTH_REGION
-                });
-                if finished {
-                    self.controls_save_pending = true;
-                    self.launcher.ctx.mark_dirty(region);
-                } else {
-                    self.launcher.ctx.mark_dirty_coalesced_for(region, 80);
-                }
+                #[cfg(feature = "x4")]
+                let _ = (brightness, finished);
             }
             ControlResult::Action(action) => match action {
                 ControlAction::FontSmaller
@@ -982,12 +971,15 @@ impl AppManager {
                 return;
             }
 
-            self.launcher.ctx.mark_dirty(Self::SCREEN_REGION);
+            if self.shared.settings.system_settings().inverted {
+                self.launcher.ctx.request_full_redraw();
+            } else {
+                self.launcher.ctx.mark_dirty(Self::SCREEN_REGION);
+            }
         }
     }
 
     pub async fn run_background(&mut self, k: &mut KernelHandle<'_>) {
-        #[cfg(feature = "picco")]
         self.save_controls(k);
         let active = self.launcher.active();
         #[cfg(feature = "picco")]
@@ -1039,7 +1031,6 @@ impl AppManager {
         self.sync_button_config();
     }
 
-    #[cfg(feature = "picco")]
     fn save_controls(&mut self, k: &mut KernelHandle<'_>) {
         if self.controls_save_pending {
             self.controls_save_pending = !self.shared.settings.save_if_dirty(k);
@@ -1073,30 +1064,20 @@ impl AppManager {
         if self.launcher.ctx.loading_active() && !opening_book {
             let region = self.launcher.ctx.loading_region();
             if region.intersects(strip.logical_window()) {
-                #[cfg(feature = "picco")]
-                {
-                    let box_w = region.w.min(300).max(168);
-                    let box_h = 44u16.min(region.h);
-                    let pill = Region::new(
-                        region.x + region.w.saturating_sub(box_w) / 2,
-                        region.y + region.h.saturating_sub(box_h) / 2,
-                        box_w,
-                        box_h,
-                    );
-                    let frame = self.launcher.ctx.loading_pct() / 12;
-                    crate::apps::widgets::touch_ui::loading_box(
-                        strip,
-                        pill,
-                        self.launcher.ctx.loading_msg(),
-                        frame,
-                    );
-                }
-                #[cfg(feature = "x4")]
-                crate::ui::draw_loading_indicator(
+                let box_w = region.w.clamp(168, 300);
+                let box_h = 44u16.min(region.h);
+                let pill = Region::new(
+                    region.x + region.w.saturating_sub(box_w) / 2,
+                    region.y + region.h.saturating_sub(box_h) / 2,
+                    box_w,
+                    box_h,
+                );
+                let frame = self.launcher.ctx.loading_pct() / 12;
+                crate::apps::widgets::touch_ui::loading_box(
                     strip,
-                    region,
+                    pill,
                     self.launcher.ctx.loading_msg(),
-                    self.launcher.ctx.loading_pct(),
+                    frame,
                 );
             }
         }
@@ -1122,9 +1103,9 @@ impl AppManager {
                 );
             }
             self.book_options.draw(strip, self.files.selected_title());
-            self.controls
-                .draw(strip, self.shared.settings.system_settings());
         }
+        self.controls
+            .draw(strip, self.shared.settings.system_settings());
         if inverted {
             strip.invert();
         }
@@ -1238,6 +1219,10 @@ impl AppLayer for AppManager {
         AppManager::ghost_clear_every(self)
     }
 
+    fn is_inverted(&self) -> bool {
+        self.shared.settings.system_settings().inverted
+    }
+
     fn load_eager_settings(&mut self, k: &mut KernelHandle<'_>) {
         AppManager::load_eager_settings(self, k);
     }
@@ -1338,8 +1323,11 @@ impl AppLayer for AppManager {
     }
 
     fn suppress_deferred_input(&self) -> bool {
+        if self.controls.open {
+            return true;
+        }
         #[cfg(feature = "picco")]
-        if self.controls.open || self.book_options.open() {
+        if self.book_options.open() {
             return true;
         }
         self.quick_menu.open

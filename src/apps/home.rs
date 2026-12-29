@@ -2,13 +2,6 @@
 
 use core::fmt::Write as _;
 
-#[cfg(feature = "x4")]
-use embedded_graphics::pixelcolor::BinaryColor;
-#[cfg(feature = "x4")]
-use embedded_graphics::prelude::*;
-#[cfg(feature = "x4")]
-use embedded_graphics::primitives::PrimitiveStyle;
-
 use crate::apps::{App, AppContext, AppId, RECENT_FILE, Transition};
 use crate::board::action::{Action, ActionEvent};
 use crate::board::{SCREEN_H, SCREEN_W};
@@ -16,89 +9,45 @@ use crate::drivers::strip::StripBuffer;
 use crate::fonts;
 use crate::kernel::KernelHandle;
 use crate::state::AppServices;
-use crate::state::bookmarks::{self, BmListEntry};
 use crate::ui::{Alignment, CONTENT_TOP, Region};
-#[cfg(feature = "x4")]
-use crate::ui::{
-    BitmapDynLabel, BitmapLabel, FULL_CONTENT_W, HEADER_W, LARGE_MARGIN, SECTION_GAP,
-    TITLE_Y_OFFSET,
-};
 
-#[cfg(feature = "x4")]
-const ITEM_W: u16 = 280;
-#[cfg(feature = "x4")]
-const ITEM_H: u16 = 52;
-#[cfg(feature = "x4")]
-const ITEM_GAP: u16 = 14;
-#[cfg(feature = "x4")]
-const ITEM_STRIDE: u16 = ITEM_H + ITEM_GAP;
-#[cfg(feature = "x4")]
-const ITEM_X: u16 = (SCREEN_W - ITEM_W) / 2;
-#[cfg(feature = "x4")]
-const TITLE_ITEM_GAP: u16 = 24;
-const MAX_ITEMS: usize = 5;
-
-// bookmark list layout (matches Files app)
-#[cfg(feature = "x4")]
-const BM_ROW_H: u16 = 52;
-#[cfg(feature = "x4")]
-const BM_ROW_GAP: u16 = 4;
-#[cfg(feature = "x4")]
-const BM_ROW_STRIDE: u16 = BM_ROW_H + BM_ROW_GAP;
-#[cfg(feature = "x4")]
-const BM_TITLE_Y: u16 = CONTENT_TOP + TITLE_Y_OFFSET;
-#[cfg(feature = "x4")]
-const BM_HEADER_LIST_GAP: u16 = SECTION_GAP;
-#[cfg(feature = "x4")]
-const BM_STATUS_W: u16 = 144;
-#[cfg(feature = "x4")]
-const BM_STATUS_X: u16 = SCREEN_W - LARGE_MARGIN - BM_STATUS_W;
+const MAX_ITEMS: usize = 4;
 
 const CONTENT_REGION: Region = Region::new(0, CONTENT_TOP, SCREEN_W, SCREEN_H - CONTENT_TOP);
 
 fn compute_item_regions(
     heading_line_h: u16,
-    _body_line_h: u16,
-    _recent: bool,
+    body_line_h: u16,
+    recent: bool,
 ) -> [Region; MAX_ITEMS] {
-    #[cfg(feature = "picco")]
-    {
-        let _ = heading_line_h;
-        let row_h = _body_line_h.saturating_add(16).max(52);
-        let gap = 4;
-        let stride = row_h + gap;
-        return if _recent {
-            let start_y = 56;
-            let menu_h = row_h * 4 + gap * 3;
-            let next_y = 768u16.saturating_sub(menu_h);
-            let cont_h = next_y.saturating_sub(start_y + 18);
-            [
-                Region::new(32, start_y, 416, cont_h),
-                Region::new(60, next_y, 360, row_h),
-                Region::new(60, next_y + stride, 360, row_h),
-                Region::new(60, next_y + stride * 2, 360, row_h),
-                Region::new(60, next_y + stride * 3, 360, row_h),
-            ]
-        } else {
-            let y0 = 140;
-            [
-                Region::new(60, y0, 360, row_h),
-                Region::new(60, y0 + stride, 360, row_h),
-                Region::new(60, y0 + stride * 2, 360, row_h),
-                Region::new(60, y0 + stride * 3, 360, row_h),
-                Region::new(0, 0, 0, 0),
-            ]
-        };
-    }
-    #[cfg(feature = "x4")]
-    {
-        let item_y = CONTENT_TOP + 8 + heading_line_h + TITLE_ITEM_GAP;
+    let _ = heading_line_h;
+    let row_h = (body_line_h.saturating_add(16).max(52) + 7) & !7;
+    let gap = 8;
+    let stride = row_h + gap;
+    let top_y = (CONTENT_TOP + 40) & !7;
+    let bottom = crate::board::caps::SAFE_BOTTOM & !7;
+    let avail = bottom.saturating_sub(top_y);
+    let menu_h = row_h * 3 + gap * 2;
+    if recent {
+        let section_gap = 16;
+        let max_cont = avail.saturating_sub(menu_h + section_gap);
+        let cont_h = ((crate::board::caps::HOME_COVER_H + 36 + 7) & !7).min(max_cont) & !7;
+        let total_h = cont_h + section_gap + menu_h;
+        let start_y = (top_y + avail.saturating_sub(total_h) / 2) & !7;
+        let next_y = (start_y + cont_h + section_gap) & !7;
         [
-            Region::new(ITEM_X, item_y, ITEM_W, ITEM_H),
-            Region::new(ITEM_X, item_y + ITEM_STRIDE, ITEM_W, ITEM_H),
-            Region::new(ITEM_X, item_y + ITEM_STRIDE * 2, ITEM_W, ITEM_H),
-            Region::new(ITEM_X, item_y + ITEM_STRIDE * 3, ITEM_W, ITEM_H),
-            Region::new(ITEM_X, item_y + ITEM_STRIDE * 4, ITEM_W, ITEM_H),
+            Region::new(32, start_y, 416, cont_h),
+            Region::new(56, next_y, 368, row_h),
+            Region::new(56, next_y + stride, 368, row_h),
+            Region::new(56, next_y + stride * 2, 368, row_h),
+        ]
+    } else {
+        let y0 = (top_y + avail.saturating_sub(menu_h) / 2) & !7;
+        [
+            Region::new(56, y0, 368, row_h),
+            Region::new(56, y0 + stride, 368, row_h),
+            Region::new(56, y0 + stride * 2, 368, row_h),
+            Region::new(0, 0, 0, 0),
         ]
     }
 }
@@ -115,10 +64,8 @@ enum MenuAction {
     OpenBookmarks,
 }
 
-#[cfg(feature = "picco")]
 const MAX_SAVED_MARKS: usize = 32;
 
-#[cfg(feature = "picco")]
 #[derive(Clone, Copy)]
 struct SavedMark {
     filename: [u8; 32],
@@ -132,7 +79,6 @@ struct SavedMark {
     is_epub: bool,
 }
 
-#[cfg(feature = "picco")]
 impl SavedMark {
     const EMPTY: Self = Self {
         filename: [0; 32],
@@ -166,28 +112,19 @@ pub struct HomeApp {
     recent_book_len: usize,
     needs_load_recent: bool,
 
-    bm_entries: [BmListEntry; bookmarks::SLOTS],
-    #[cfg(feature = "picco")]
     saved_marks: [SavedMark; MAX_SAVED_MARKS],
     bm_count: usize,
     bm_selected: usize,
     bm_scroll: usize,
     needs_load_bookmarks: bool,
-    #[cfg(feature = "picco")]
     recent_title: [u8; 96],
-    #[cfg(feature = "picco")]
     recent_title_len: usize,
-    #[cfg(feature = "picco")]
-    recent_cover: Option<crate::kernel::work_queue::DecodedImage>,
-    #[cfg(feature = "picco")]
+    recent_cover: Option<crate::apps::covers::CoverImage>,
     needs_load_cover: bool,
     #[cfg(feature = "picco")]
     cover_opening: bool,
-    #[cfg(feature = "picco")]
     ui_font_idx: u8,
-    #[cfg(feature = "picco")]
     focused: bool,
-    #[cfg(feature = "picco")]
     pressed: Option<usize>,
 }
 
@@ -212,32 +149,23 @@ impl HomeApp {
             selected: 0,
             ui_fonts: uf,
             item_regions: compute_item_regions(uf.heading.line_height, uf.body.line_height, false),
-            item_count: 4, // updated after load; may include Continue
+            item_count: 3, // updated after load; may include Continue
             recent_book: [0u8; 32],
             recent_book_len: 0,
             needs_load_recent: false,
-            bm_entries: [BmListEntry::EMPTY; bookmarks::SLOTS],
-            #[cfg(feature = "picco")]
             saved_marks: [SavedMark::EMPTY; MAX_SAVED_MARKS],
             bm_count: 0,
             bm_selected: 0,
             bm_scroll: 0,
             needs_load_bookmarks: false,
-            #[cfg(feature = "picco")]
             recent_title: [0; 96],
-            #[cfg(feature = "picco")]
             recent_title_len: 0,
-            #[cfg(feature = "picco")]
             recent_cover: None,
-            #[cfg(feature = "picco")]
             needs_load_cover: false,
             #[cfg(feature = "picco")]
             cover_opening: false,
-            #[cfg(feature = "picco")]
             ui_font_idx: 0,
-            #[cfg(feature = "picco")]
-            focused: false,
-            #[cfg(feature = "picco")]
+            focused: cfg!(feature = "x4"),
             pressed: None,
         }
     }
@@ -249,10 +177,7 @@ impl HomeApp {
             self.ui_fonts.body.line_height,
             self.has_recent(),
         );
-        #[cfg(feature = "picco")]
-        {
-            self.ui_font_idx = idx;
-        }
+        self.ui_font_idx = idx;
     }
 
     // Session state accessors for RTC persistence
@@ -313,7 +238,6 @@ impl HomeApp {
         match k.read_app_data_start(RECENT_FILE, &mut buf) {
             Ok((_, n)) if n > 0 => {
                 let n = n.min(32);
-                #[cfg(feature = "picco")]
                 if self.recent_book[..self.recent_book_len] != buf[..n] {
                     self.recent_title_len = 0;
                     self.recent_cover = None;
@@ -324,12 +248,9 @@ impl HomeApp {
             }
             _ => {
                 self.recent_book_len = 0;
-                #[cfg(feature = "picco")]
-                {
-                    self.recent_title_len = 0;
-                    self.recent_cover = None;
-                    self.needs_load_cover = false;
-                }
+                self.recent_title_len = 0;
+                self.recent_cover = None;
+                self.needs_load_cover = false;
             }
         }
         self.rebuild_item_count();
@@ -337,18 +258,15 @@ impl HomeApp {
     }
 
     fn rebuild_item_count(&mut self) {
-        self.item_count = if self.recent_book_len > 0 { 5 } else { 4 };
+        self.item_count = if self.recent_book_len > 0 { 4 } else { 3 };
         if self.selected >= self.item_count {
             self.selected = 0;
         }
-        #[cfg(feature = "picco")]
-        {
-            self.item_regions = compute_item_regions(
-                self.ui_fonts.heading.line_height,
-                self.ui_fonts.body.line_height,
-                self.has_recent(),
-            );
-        }
+        self.item_regions = compute_item_regions(
+            self.ui_fonts.heading.line_height,
+            self.ui_fonts.body.line_height,
+            self.has_recent(),
+        );
     }
 
     fn has_recent(&self) -> bool {
@@ -359,17 +277,15 @@ impl HomeApp {
         if self.has_recent() {
             match idx {
                 0 => "Continue",
-                1 => "Files",
+                1 => "Books",
                 2 => "Bookmarks",
-                3 => "Settings",
-                _ => "Upload",
+                _ => "Settings",
             }
         } else {
             match idx {
-                0 => "Files",
+                0 => "Books",
                 1 => "Bookmarks",
-                2 => "Settings",
-                _ => "Upload",
+                _ => "Settings",
             }
         }
     }
@@ -380,17 +296,27 @@ impl HomeApp {
                 0 => MenuAction::Continue,
                 1 => MenuAction::Push(AppId::Files),
                 2 => MenuAction::OpenBookmarks,
-                3 => MenuAction::Push(AppId::Settings),
-                _ => MenuAction::Push(AppId::Upload),
+                _ => MenuAction::Push(AppId::Settings),
             }
         } else {
             match idx {
                 0 => MenuAction::Push(AppId::Files),
                 1 => MenuAction::OpenBookmarks,
-                2 => MenuAction::Push(AppId::Settings),
-                _ => MenuAction::Push(AppId::Upload),
+                _ => MenuAction::Push(AppId::Settings),
             }
         }
+    }
+
+    fn focus_region(&self, idx: usize) -> Region {
+        if idx == 0
+            && self.has_recent()
+            && let Some(cover) = &self.recent_cover
+        {
+            let cr = self.hero_cover_rect(cover);
+            let ty = (cr.y + cr.h + 8) & !7;
+            return Region::new(32, ty, 416, 40);
+        }
+        self.item_regions[idx]
     }
 
     fn move_selection(&mut self, delta: isize, ctx: &mut AppContext) {
@@ -400,97 +326,46 @@ impl HomeApp {
         }
         let new = (self.selected as isize + delta).rem_euclid(count as isize) as usize;
         if new != self.selected {
-            ctx.mark_dirty(self.item_regions[self.selected]);
+            ctx.mark_dirty(self.focus_region(self.selected));
             self.selected = new;
-            ctx.mark_dirty(self.item_regions[self.selected]);
+            ctx.mark_dirty(self.focus_region(self.selected));
         }
     }
 
     fn bm_list_y(&self) -> u16 {
-        #[cfg(feature = "picco")]
-        {
-            return crate::apps::widgets::touch_layout::LIST_TOP;
-        }
-        #[cfg(feature = "x4")]
-        {
-            BM_TITLE_Y + self.ui_fonts.heading.line_height + BM_HEADER_LIST_GAP
-        }
+        crate::apps::widgets::touch_layout::LIST_TOP
     }
 
     fn bm_visible_lines(&self) -> usize {
-        #[cfg(feature = "x4")]
-        let available = SCREEN_H.saturating_sub(self.bm_list_y());
-        #[cfg(feature = "picco")]
-        {
-            return crate::apps::widgets::touch_layout::list_capacity(self.bm_row_height())
-                .min(bookmarks::SLOTS);
-        }
-        #[cfg(feature = "x4")]
-        {
-            let rows = (available / BM_ROW_STRIDE) as usize;
-            rows.max(1).min(bookmarks::SLOTS)
-        }
+        let avail = crate::board::caps::LIST_BOTTOM.saturating_sub(self.bm_list_y());
+        ((avail / self.bm_row_height().max(1)) as usize)
+            .max(1)
+            .min(MAX_SAVED_MARKS)
     }
 
     fn bm_row_region(&self, i: usize) -> Region {
-        #[cfg(feature = "picco")]
-        {
-            return crate::apps::widgets::touch_ui::region(
-                crate::apps::widgets::touch_layout::list_row(i, self.bm_row_height()),
-            );
-        }
-        #[cfg(feature = "x4")]
-        Region::new(
-            LARGE_MARGIN,
-            self.bm_list_y() + i as u16 * BM_ROW_STRIDE,
-            FULL_CONTENT_W,
-            BM_ROW_H,
-        )
+        crate::apps::widgets::touch_ui::region(crate::apps::widgets::touch_layout::list_row(
+            i,
+            self.bm_row_height(),
+        ))
     }
 
     fn bm_list_region(&self) -> Region {
         let vis = self.bm_visible_lines();
-        #[cfg(feature = "picco")]
-        {
-            return Region::new(16, self.bm_list_y(), 448, self.bm_row_height() * vis as u16);
-        }
-        #[cfg(feature = "x4")]
-        Region::new(
-            LARGE_MARGIN,
-            self.bm_list_y(),
-            FULL_CONTENT_W,
-            self.bm_row_height() * vis as u16,
-        )
+        Region::new(16, self.bm_list_y(), 448, self.bm_row_height() * vis as u16)
     }
 
     fn bm_status_region(&self) -> Region {
-        #[cfg(feature = "picco")]
-        {
-            return Region::new(
-                328,
-                crate::apps::widgets::touch_layout::HEADER_Y,
-                128,
-                crate::apps::widgets::touch_layout::HEADER_H,
-            );
-        }
-        #[cfg(feature = "x4")]
         Region::new(
-            BM_STATUS_X,
-            BM_TITLE_Y,
-            BM_STATUS_W,
-            self.ui_fonts.heading.line_height,
+            328,
+            crate::apps::widgets::touch_layout::HEADER_Y,
+            128,
+            crate::apps::widgets::touch_layout::HEADER_H,
         )
     }
 
     fn bm_row_height(&self) -> u16 {
-        #[cfg(feature = "picco")]
-        {
-            crate::apps::widgets::touch_layout::row_height(self.ui_fonts.body.line_height)
-        }
-        #[cfg(feature = "x4")]
-        {
-            BM_ROW_STRIDE
-        }
+        crate::apps::widgets::touch_layout::row_height(self.ui_fonts.body.line_height)
     }
 
     #[cfg(feature = "picco")]
@@ -508,8 +383,7 @@ impl HomeApp {
         self.item_regions[0]
     }
 
-    #[cfg(feature = "picco")]
-    fn hero_cover_rect(&self, cover: &crate::kernel::work_queue::DecodedImage) -> Region {
+    fn hero_cover_rect(&self, cover: &crate::apps::covers::CoverImage) -> Region {
         let rect = self.item_regions[0];
         let total_h = cover.height.saturating_add(36);
         let top = rect.y + rect.h.saturating_sub(total_h) / 2;
@@ -592,18 +466,13 @@ impl App<AppId> for HomeApp {
         _shared: &mut AppServices,
         k: &mut KernelHandle<'_>,
     ) {
-        if cfg!(feature = "picco") {
-            self.load_recent(k);
-        }
+        self.load_recent(k);
         ctx.clear_message();
         self.state = HomeState::Menu;
         self.selected = 0;
-        #[cfg(feature = "picco")]
-        {
-            self.focused = false;
-            self.pressed = None;
-            self.needs_load_recent = self.has_recent();
-        }
+        self.focused = cfg!(feature = "x4");
+        self.pressed = None;
+        self.needs_load_recent = self.has_recent();
         ctx.mark_dirty(CONTENT_REGION);
     }
 
@@ -613,24 +482,20 @@ impl App<AppId> for HomeApp {
         _shared: &mut AppServices,
         k: &mut KernelHandle<'_>,
     ) {
-        if cfg!(feature = "picco") {
-            self.load_recent(k);
-        }
+        self.load_recent(k);
         self.state = HomeState::Menu;
         self.selected = 0;
         self.needs_load_recent = true;
-        #[cfg(feature = "picco")]
-        {
-            self.focused = false;
-            self.pressed = None;
-        }
+        self.focused = cfg!(feature = "x4");
+        self.pressed = None;
         ctx.mark_dirty(CONTENT_REGION);
     }
 
     fn on_exit(&mut self, _shared: &mut AppServices) {
-        #[cfg(feature = "picco")]
+        self.pressed = None;
+        #[cfg(feature = "x4")]
         {
-            self.pressed = None;
+            self.recent_cover = None;
         }
     }
 
@@ -642,51 +507,54 @@ impl App<AppId> for HomeApp {
     ) {
         if self.needs_load_recent {
             let old_count = self.item_count;
+            let old_title_len = self.recent_title_len;
+            let mut old_title = [0u8; 96];
+            old_title[..old_title_len].copy_from_slice(&self.recent_title[..old_title_len]);
+            let had_cover = self.recent_cover.is_some();
+
             self.load_recent(k);
-            #[cfg(feature = "picco")]
-            {
-                self.recent_title_len = 0;
-                if self.has_recent() {
-                    let _ = shared.library.ensure_loaded(k);
-                    if let Some((title, len)) = shared
-                        .library
-                        .find_title(&self.recent_book[..self.recent_book_len])
-                    {
-                        let n = (len as usize).min(self.recent_title.len());
-                        self.recent_title[..n].copy_from_slice(&title[..n]);
-                        self.recent_title_len = n;
-                    }
-                    if let Ok(name) =
+            self.recent_title_len = 0;
+            if self.has_recent() {
+                let _ = shared.library.ensure_loaded(k);
+                if let Some((title, len)) = shared
+                    .library
+                    .find_title(&self.recent_book[..self.recent_book_len])
+                {
+                    let n = (len as usize).min(self.recent_title.len());
+                    self.recent_title[..n].copy_from_slice(&title[..n]);
+                    self.recent_title_len = n;
+                }
+                if self.recent_cover.is_none()
+                    && let Ok(name) =
                         core::str::from_utf8(&self.recent_book[..self.recent_book_len])
-                        && let Ok(size) = k.file_size(name)
-                    {
-                        match crate::apps::covers::load_cached(k, name, size) {
-                            crate::apps::covers::CoverCache::Hit(img) => {
-                                self.recent_cover = Some(img);
-                                self.needs_load_cover = false;
-                            }
-                            crate::apps::covers::CoverCache::NoCover => {
-                                self.recent_cover = None;
-                                self.needs_load_cover = false;
-                            }
-                            crate::apps::covers::CoverCache::Missing => {
-                                self.recent_cover = None;
-                                self.needs_load_cover = true;
-                            }
+                    && let Ok(size) = k.file_size(name)
+                {
+                    match crate::apps::covers::load_cached(k, name, size) {
+                        crate::apps::covers::CoverCache::Hit(img) => {
+                            self.recent_cover = Some(img);
+                            self.needs_load_cover = false;
+                        }
+                        crate::apps::covers::CoverCache::NoCover => {
+                            self.recent_cover = None;
+                            self.needs_load_cover = false;
+                        }
+                        crate::apps::covers::CoverCache::Missing => {
+                            self.recent_cover = None;
+                            self.needs_load_cover = true;
                         }
                     }
                 }
-                if self.state == HomeState::Menu {
-                    ctx.mark_dirty(self.menu_region());
-                }
             }
-            if self.item_count != old_count {
+            let changed = self.item_count != old_count
+                || self.recent_title_len != old_title_len
+                || self.recent_title[..self.recent_title_len] != old_title[..old_title_len]
+                || self.recent_cover.is_some() != had_cover;
+            if changed && self.state == HomeState::Menu {
                 ctx.mark_dirty(self.menu_region());
             }
         }
 
-        #[cfg(feature = "picco")]
-        if self.needs_load_cover && self.has_recent() {
+        if self.needs_load_cover && self.has_recent() && !k.display_busy() {
             self.needs_load_cover = false;
             if let Ok(name) = core::str::from_utf8(&self.recent_book[..self.recent_book_len])
                 && let Ok(size) = k.file_size(name)
@@ -699,74 +567,53 @@ impl App<AppId> for HomeApp {
         }
 
         if self.needs_load_bookmarks {
-            #[cfg(feature = "picco")]
-            {
-                let _ = shared.library.ensure_loaded(k);
-                let mut total = 0usize;
-                let mut book_marks = crate::apps::reader::marks::BookMarks::new();
-                for i in 0..shared.library.len() {
+            let _ = shared.library.ensure_loaded(k);
+            let mut total = 0usize;
+            let mut book_marks = crate::apps::reader::marks::BookMarks::new();
+            for i in 0..shared.library.len() {
+                if total >= MAX_SAVED_MARKS {
+                    break;
+                }
+                let Some(entry) = shared.library.entry(i) else {
+                    continue;
+                };
+                if entry.is_dir {
+                    continue;
+                }
+                let fname = &entry.name[..entry.name_len as usize];
+                let dir = smol_epub::cache::dir_name_for_hash(smol_epub::cache::fnv1a(fname));
+                book_marks.load(k, smol_epub::cache::dir_name_str(&dir));
+                if book_marks.is_empty() {
+                    continue;
+                }
+                let title_bytes = entry.display_name().as_bytes();
+                let is_epub = crate::state::library::is_epub_name(fname);
+                for j in 0..book_marks.len() {
                     if total >= MAX_SAVED_MARKS {
                         break;
                     }
-                    let Some(entry) = shared.library.entry(i) else {
-                        continue;
-                    };
-                    if entry.is_dir {
-                        continue;
+                    if let Some(m) = book_marks.get(j) {
+                        let mut sm = SavedMark::EMPTY;
+                        let nl = fname.len().min(sm.filename.len());
+                        sm.filename[..nl].copy_from_slice(&fname[..nl]);
+                        sm.name_len = nl as u8;
+                        let tl = title_bytes.len().min(sm.title.len());
+                        sm.title[..tl].copy_from_slice(&title_bytes[..tl]);
+                        sm.title_len = tl as u8;
+                        sm.chapter = m.chapter;
+                        sm.byte_offset = m.byte_offset;
+                        sm.snippet = m.snippet;
+                        sm.snippet_len = m.snippet_len;
+                        sm.is_epub = is_epub;
+                        self.saved_marks[total] = sm;
+                        total += 1;
                     }
-                    let fname = &entry.name[..entry.name_len as usize];
-                    let dir = smol_epub::cache::dir_name_for_hash(smol_epub::cache::fnv1a(fname));
-                    book_marks.load(k, smol_epub::cache::dir_name_str(&dir));
-                    if book_marks.is_empty() {
-                        continue;
-                    }
-                    let title_bytes = entry.display_name().as_bytes();
-                    let is_epub = crate::state::library::is_epub_name(fname);
-                    for j in 0..book_marks.len() {
-                        if total >= MAX_SAVED_MARKS {
-                            break;
-                        }
-                        if let Some(m) = book_marks.get(j) {
-                            let mut sm = SavedMark::EMPTY;
-                            let nl = fname.len().min(sm.filename.len());
-                            sm.filename[..nl].copy_from_slice(&fname[..nl]);
-                            sm.name_len = nl as u8;
-                            let tl = title_bytes.len().min(sm.title.len());
-                            sm.title[..tl].copy_from_slice(&title_bytes[..tl]);
-                            sm.title_len = tl as u8;
-                            sm.chapter = m.chapter;
-                            sm.byte_offset = m.byte_offset;
-                            sm.snippet = m.snippet;
-                            sm.snippet_len = m.snippet_len;
-                            sm.is_epub = is_epub;
-                            self.saved_marks[total] = sm;
-                            total += 1;
-                        }
-                    }
-                }
-                self.bm_count = total;
-                if self.bm_selected >= self.bm_count {
-                    self.bm_selected = 0;
-                    self.bm_scroll = 0;
                 }
             }
-            #[cfg(feature = "x4")]
-            {
-                self.bm_count = shared.bookmarks.load_all(&mut self.bm_entries);
-                let _ = shared.library.ensure_loaded(k);
-                for i in 0..self.bm_count {
-                    let entry = &self.bm_entries[i];
-                    let fname = &entry.filename[..entry.name_len as usize];
-                    if let Some((title, len)) = shared.library.find_title(fname) {
-                        let mut tbuf = [0u8; 96];
-                        let n = (len as usize).min(96);
-                        tbuf[..n].copy_from_slice(&title[..n]);
-                        self.bm_entries[i].set_title(&tbuf[..n]);
-                    } else {
-                        // inline humanize: lowercase all-upper SFN filenames
-                        humanize_bm_entry(&mut self.bm_entries[i]);
-                    }
-                }
+            self.bm_count = total;
+            if self.bm_selected >= self.bm_count {
+                self.bm_selected = 0;
+                self.bm_scroll = 0;
             }
             self.needs_load_bookmarks = false;
             if self.state == HomeState::ShowBookmarks {
@@ -991,18 +838,9 @@ impl HomeApp {
 
             ActionEvent::Press(Action::Select) => {
                 if self.bm_count > 0 && self.bm_selected < self.bm_count {
-                    #[cfg(feature = "picco")]
-                    {
-                        let mark = &self.saved_marks[self.bm_selected];
-                        shared.pending_jump = Some((mark.chapter, mark.byte_offset));
-                        ctx.set_message(&mark.filename[..mark.name_len as usize]);
-                    }
-                    #[cfg(feature = "x4")]
-                    {
-                        let _ = shared;
-                        let slot = &self.bm_entries[self.bm_selected];
-                        ctx.set_message(&slot.filename[..slot.name_len as usize]);
-                    }
+                    let mark = &self.saved_marks[self.bm_selected];
+                    shared.pending_jump = Some((mark.chapter, mark.byte_offset));
+                    ctx.set_message(&mark.filename[..mark.name_len as usize]);
                     self.state = HomeState::Menu;
                     Transition::Push(AppId::Reader)
                 } else {
@@ -1016,9 +854,16 @@ impl HomeApp {
 }
 
 impl HomeApp {
-    #[cfg(feature = "picco")]
     fn draw_menu(&self, strip: &mut StripBuffer) {
         use crate::apps::widgets::touch_ui;
+        #[cfg(feature = "x4")]
+        touch_ui::text(
+            strip,
+            Region::new(24, CONTENT_TOP + 4, 180, 24),
+            "pulp-os",
+            fonts::chrome_font(),
+            Alignment::CenterLeft,
+        );
         for i in 0..self.item_count {
             let rect = self.item_regions[i];
             if !rect.intersects(strip.logical_window()) {
@@ -1061,27 +906,21 @@ impl HomeApp {
                             .draw(strip);
                     }
                     let title_y = cover_rect.y + cover_rect.h + 12;
-                    if focused {
-                        let mut focused_title = crate::ui::StackFmt::<96>::new();
+                    let mut focused_title = crate::ui::StackFmt::<96>::new();
+                    let shown_title = if focused {
                         let _ = write!(focused_title, "> {} <", title);
-                        touch_ui::text_fg(
-                            strip,
-                            Region::new(rect.x + 8, title_y, rect.w - 16, 24),
-                            focused_title.as_str(),
-                            fonts::chrome_font(),
-                            Alignment::Center,
-                            fg,
-                        );
+                        focused_title.as_str()
                     } else {
-                        touch_ui::text_fg(
-                            strip,
-                            Region::new(rect.x + 8, title_y, rect.w - 16, 24),
-                            title,
-                            fonts::chrome_font(),
-                            Alignment::Center,
-                            fg,
-                        );
-                    }
+                        title
+                    };
+                    touch_ui::text_fg(
+                        strip,
+                        Region::new(rect.x + 8, title_y, rect.w - 16, 24),
+                        shown_title,
+                        fonts::chrome_font(),
+                        Alignment::Center,
+                        fg,
+                    );
                 } else if self.needs_load_cover {
                     let pill_w = 200u16;
                     let pill_h = 44u16;
@@ -1133,30 +972,6 @@ impl HomeApp {
         }
     }
 
-    #[cfg(feature = "x4")]
-    fn draw_menu(&self, strip: &mut StripBuffer) {
-        let title_region = Region::new(
-            ITEM_X,
-            CONTENT_TOP + 8,
-            ITEM_W,
-            self.ui_fonts.heading.line_height,
-        );
-        BitmapLabel::new(title_region, "pulp-os", self.ui_fonts.heading)
-            .alignment(Alignment::Center)
-            .draw(strip)
-            .unwrap();
-
-        for i in 0..self.item_count {
-            let label = self.item_label(i);
-            BitmapLabel::new(self.item_regions[i], label, self.ui_fonts.body)
-                .alignment(Alignment::Center)
-                .inverted(i == self.selected)
-                .draw(strip)
-                .unwrap();
-        }
-    }
-
-    #[cfg(feature = "picco")]
     fn draw_bookmarks(&self, strip: &mut StripBuffer) {
         use crate::apps::widgets::touch_ui;
         let visible = self.bm_visible_lines();
@@ -1169,7 +984,13 @@ impl HomeApp {
                 let _ = write!(status, "{}", self.bm_count);
             }
         }
-        touch_ui::header(strip, "Bookmarks", status.as_str(), true, self.ui_font_idx);
+        touch_ui::header(
+            strip,
+            "Bookmarks",
+            status.as_str(),
+            cfg!(feature = "picco"),
+            self.ui_font_idx,
+        );
         if self.bm_count == 0 {
             touch_ui::text(
                 strip,
@@ -1230,77 +1051,5 @@ impl HomeApp {
                 fg,
             );
         }
-    }
-
-    #[cfg(feature = "x4")]
-    fn draw_bookmarks(&self, strip: &mut StripBuffer) {
-        let header_region = Region::new(
-            LARGE_MARGIN,
-            BM_TITLE_Y,
-            HEADER_W,
-            self.ui_fonts.heading.line_height,
-        );
-        BitmapLabel::new(header_region, "Bookmarks", self.ui_fonts.heading)
-            .alignment(Alignment::CenterLeft)
-            .draw(strip)
-            .unwrap();
-
-        if self.bm_count > 0 {
-            let mut status = BitmapDynLabel::<20>::new(self.bm_status_region(), self.ui_fonts.body)
-                .alignment(Alignment::CenterRight);
-            let _ = write!(status, "{}/{}", self.bm_selected + 1, self.bm_count);
-            status.draw(strip).unwrap();
-        } else {
-            self.bm_status_region()
-                .to_rect()
-                .into_styled(PrimitiveStyle::with_fill(BinaryColor::Off))
-                .draw(strip)
-                .unwrap();
-        }
-
-        if self.bm_count == 0 {
-            BitmapLabel::new(self.bm_row_region(0), "No bookmarks", self.ui_fonts.body)
-                .alignment(Alignment::CenterLeft)
-                .draw(strip)
-                .unwrap();
-            return;
-        }
-
-        let vis = self.bm_visible_lines();
-        let visible = vis.min(self.bm_count.saturating_sub(self.bm_scroll));
-
-        for i in 0..vis {
-            let region = self.bm_row_region(i);
-            if i < visible {
-                let idx = self.bm_scroll + i;
-                let entry = &self.bm_entries[idx];
-                let name = entry.display_name();
-
-                BitmapLabel::new(region, name, self.ui_fonts.body)
-                    .alignment(Alignment::CenterLeft)
-                    .inverted(idx == self.bm_selected)
-                    .draw(strip)
-                    .unwrap();
-            } else {
-                region
-                    .to_rect()
-                    .into_styled(PrimitiveStyle::with_fill(BinaryColor::Off))
-                    .draw(strip)
-                    .unwrap();
-            }
-        }
-    }
-}
-
-// humanize an all-uppercase SFN bookmark filename into the title field
-fn humanize_bm_entry(entry: &mut BmListEntry) {
-    if entry.name_len == 0 || entry.title_len > 0 {
-        return;
-    }
-    if let Some(n) = crate::drivers::storage::humanize_upper(
-        &entry.filename[..entry.name_len as usize],
-        &mut entry.title,
-    ) {
-        entry.title_len = n;
     }
 }

@@ -1,10 +1,5 @@
 use embedded_graphics::{
-    geometry::Size,
-    mono_font::{MonoTextStyle, ascii::FONT_9X18},
-    pixelcolor::BinaryColor,
-    prelude::*,
-    primitives::PrimitiveStyle,
-    text::Text,
+    geometry::Size, pixelcolor::BinaryColor, prelude::*, primitives::PrimitiveStyle,
 };
 
 use super::touch_layout;
@@ -164,22 +159,6 @@ pub fn text_fg(
     }
 }
 
-pub fn mono_text(strip: &mut StripBuffer, rect: Region, label: &str, alignment: Alignment) {
-    if !rect.intersects(strip.logical_window()) || label.is_empty() {
-        return;
-    }
-    let max_chars = (rect.w / 9) as usize;
-    let label = if label.len() > max_chars {
-        &label[..max_chars]
-    } else {
-        label
-    };
-    let width = (label.len() as u32) * 9;
-    let position = alignment.position(rect, Size::new(width, 18));
-    let style = MonoTextStyle::new(&FONT_9X18, BinaryColor::On);
-    let _ = Text::new(label, Point::new(position.x, position.y + 14), style).draw(strip);
-}
-
 pub fn paragraph(
     strip: &mut StripBuffer,
     rect: Region,
@@ -193,22 +172,10 @@ pub fn paragraph(
 pub fn paragraph_aligned(
     strip: &mut StripBuffer,
     rect: Region,
-    label: &str,
-    font: &BitmapFont,
-    lines: usize,
-    alignment: Alignment,
-) {
-    paragraph_aligned_fg(strip, rect, label, font, lines, alignment, BinaryColor::On);
-}
-
-pub fn paragraph_aligned_fg(
-    strip: &mut StripBuffer,
-    rect: Region,
     mut label: &str,
     font: &BitmapFont,
     lines: usize,
     alignment: Alignment,
-    foreground: BinaryColor,
 ) {
     for i in 0..lines {
         if label.is_empty() {
@@ -221,7 +188,7 @@ pub fn paragraph_aligned_fg(
             font.line_height,
         );
         if i + 1 == lines {
-            text_fg(strip, line, label, font, alignment, foreground);
+            text(strip, line, label, font, alignment);
             break;
         }
         let mut width = 0u16;
@@ -240,14 +207,7 @@ pub fn paragraph_aligned_fg(
         if end == 0 {
             break;
         }
-        text_fg(
-            strip,
-            line,
-            label[..end].trim_end(),
-            font,
-            alignment,
-            foreground,
-        );
+        text(strip, line, label[..end].trim_end(), font, alignment);
         label = label[end..].trim_start();
     }
 }

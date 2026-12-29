@@ -18,7 +18,7 @@ use pixels::{PLANE_BYTES, RetainedFrame, use_fast_feedback};
 pub use pixels::{PLANES_BYTES, is_feedback_area};
 
 // Pixel bytes encoded per SPI write (two bits per pixel on the wire).
-const CHUNK: usize = 128;
+const CHUNK: usize = 400;
 // Rails stay up this long after small feedback so drags do not pay for a
 // power cycle per step.
 const RAILS_IDLE_MS: u64 = 1500;
@@ -52,6 +52,46 @@ const fn build_waveform(header5: u8, levels: [[u8; 2]; 6], phases: [u8; 8]) -> [
     }
     lut
 }
+
+// Single-pass 4-gray full-screen waveform (BOOX build 2922 slot 4, FreeInk Ssd2677Luts.h).
+// Wire codes: 00 = black, 01 = dark gray, 10 = light gray, 11 = white.
+const fn build_image_waveform() -> [u8; 535] {
+    let levels0: [[u8; 2]; 6] = [
+        [0x7f, 0xff],
+        [0xdc, 0xde],
+        [0xdc, 0xfc],
+        [0xdc, 0xfc],
+        [0xfc, 0xde],
+        [0xff, 0xff],
+    ];
+    let phases0: [u8; 8] = [0xbe, 0xbe, 0xbe, 0xef, 0xbd, 0xbd, 0x7f, 0xef];
+    let levels1: [[u8; 2]; 6] = [
+        [0x7f, 0xff],
+        [0xfb, 0xfe],
+        [0xf7, 0xff],
+        [0xf7, 0xf7],
+        [0xd5, 0xf7],
+        [0xff, 0xff],
+    ];
+    let phases1: [u8; 8] = [0x2f, 0xef, 0xef, 0xef, 0xff, 0x7f, 0xff, 0xef];
+    let mut lut = build_waveform(0x2c, levels0, phases0);
+    let mut table = 0;
+    while table < 6 {
+        let offset = 7 + table * 88 + 11;
+        lut[offset] = 0xef;
+        lut[offset + 1] = levels1[table][0];
+        lut[offset + 2] = levels1[table][1];
+        let mut i = 0;
+        while i < 8 {
+            lut[offset + 3 + i] = phases1[i];
+            i += 1;
+        }
+        table += 1;
+    }
+    lut
+}
+
+static IMAGE_WAVEFORM: [u8; 535] = build_image_waveform();
 
 static FULL_WAVEFORM: [u8; 535] = build_waveform(
     0x10,
@@ -277,8 +317,10 @@ where
         }
         let mut packed = [0u8; CHUNK * 2];
         for start in (0..PLANE_BYTES).step_by(CHUNK) {
-            self.frame.pack_gray(start, &mut packed);
-            if self.spi.write(&packed).is_err() {
+            let len = CHUNK.min(PLANE_BYTES - start);
+            let out = &mut packed[..len * 2];
+            self.frame.pack_gray(start, out);
+            if self.spi.write(out).is_err() {
                 return self.fail("gray transfer");
             }
         }
@@ -293,6 +335,36 @@ where
         self.initial
     }
 
+    fn write_full_gray_frame<F: Fn(&mut StripBuffer)>(
+        &mut self,
+        strip: &mut StripBuffer,
+        draw: &F,
+    ) -> bool {
+        if !self.command(0x10, &[]) {
+            return false;
+        }
+        self.frame.begin();
+        let mut packed = [0u8; CHUNK * 2];
+        for i in 0..STRIP_COUNT {
+            strip.begin_strip(Rotation::Deg270, i);
+            draw(strip);
+            let offset = i as usize * strip.data().len();
+            for (n, chunk) in strip.data().chunks(CHUNK).enumerate() {
+                let at = n * CHUNK;
+                let gray = strip.has_gray().then(|| {
+                    let range = at..at + chunk.len();
+                    (&strip.gray_hi()[range.clone()], &strip.gray_lo()[range])
+                });
+                let out = &mut packed[..chunk.len() * 2];
+                self.frame.pack_full_gray(offset + at, chunk, gray, out);
+                if self.spi.write(out).is_err() {
+                    return self.fail("frame transfer");
+                }
+            }
+        }
+        true
+    }
+
     pub fn start_full_update<F: Fn(&mut StripBuffer)>(
         &mut self,
         strip: &mut StripBuffer,
@@ -300,7 +372,7 @@ where
         draw: &F,
     ) -> bool {
         self.keep_power = false;
-        self.write_frame(strip, draw, true).is_some() && self.start_update(&FULL_WAVEFORM)
+        self.write_full_gray_frame(strip, draw) && self.start_update(&IMAGE_WAVEFORM)
     }
 
     pub fn finish_full_update(&mut self) {
@@ -367,6 +439,17 @@ where
         &mut self.busy
     }
 
+    pub async fn wait_ready_async(&mut self) {
+        let now = Instant::now();
+        if now < self.settle_until {
+            let rem_ms = (self.settle_until - now).as_millis();
+            if rem_ms > 0 {
+                Timer::after(Duration::from_millis(rem_ms)).await;
+            }
+        }
+        let _ = self.busy.wait_for_high().await;
+    }
+
     async fn wait_async(&mut self) -> bool {
         Timer::after(Duration::from_millis(10)).await;
         let ready = with_timeout(
@@ -395,6 +478,23 @@ where
         }
         self.finish_full_update();
         self.finish_async().await
+    }
+
+    // Fast 1-bit B/W full refresh (~550 ms, no gray pass) for pure B/W screens like sleep.
+    pub async fn full_bw_refresh_async<F: Fn(&mut StripBuffer)>(
+        &mut self,
+        strip: &mut StripBuffer,
+        _delay: &mut Delay,
+        draw: &F,
+    ) -> bool {
+        self.keep_power = false;
+        let started =
+            self.write_frame(strip, draw, true).is_some() && self.start_update(&FULL_WAVEFORM);
+        if !started || !self.wait_async().await {
+            return false;
+        }
+        self.finish_full_update();
+        self.power_off_async().await
     }
 
     #[allow(clippy::too_many_arguments)]

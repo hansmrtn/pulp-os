@@ -11,20 +11,15 @@ pub mod bitmap_label;
 pub mod book_options;
 #[cfg(feature = "x4")]
 pub mod button_feedback;
-#[cfg(feature = "picco")]
 pub mod control_input;
-#[cfg(feature = "picco")]
 pub mod controls;
-#[cfg(feature = "picco")]
 pub mod icons;
 #[cfg(feature = "picco")]
 pub mod keyboard;
 pub mod list;
 pub mod quick_menu;
 pub mod selectable_row;
-#[cfg(feature = "picco")]
 pub mod touch_layout;
-#[cfg(feature = "picco")]
 pub mod touch_ui;
 
 pub use bitmap_label::{BitmapDynLabel, BitmapLabel};

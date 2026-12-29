@@ -4,9 +4,6 @@
 use alloc::vec::Vec;
 use core::fmt::Write as _;
 
-#[cfg(feature = "x4")]
-use embedded_graphics::{pixelcolor::BinaryColor, prelude::*, primitives::PrimitiveStyle};
-
 use crate::apps::{App, AppContext, AppId, Transition};
 use crate::board::action::{Action, ActionEvent};
 use crate::board::{SCREEN_H, SCREEN_W};
@@ -17,16 +14,11 @@ use crate::fonts;
 use crate::kernel::KernelHandle;
 use crate::kernel::QuickAction;
 use crate::state::AppServices;
-#[cfg(feature = "x4")]
-use crate::ui::{Alignment, BitmapDynLabel, BitmapLabel, HEADER_W};
-use crate::ui::{CONTENT_TOP, FULL_CONTENT_W, LARGE_MARGIN, Region, SECTION_GAP, TITLE_Y_OFFSET};
+use crate::ui::{CONTENT_TOP, FULL_CONTENT_W, LARGE_MARGIN, Region};
 use smol_epub::cache;
 use smol_epub::epub::{self, EpubMeta, EpubSpine};
 use smol_epub::zip::ZipIndex;
 
-#[cfg(feature = "x4")]
-const MAX_PAGE_SIZE: usize = 14;
-#[cfg(feature = "picco")]
 const MAX_PAGE_SIZE: usize = 12;
 
 const QA_DELETE_FILE: u8 = 1;
@@ -36,19 +28,6 @@ const QA_MAX: usize = 2;
 const LIST_X: u16 = LARGE_MARGIN;
 const LIST_W: u16 = FULL_CONTENT_W;
 
-const TITLE_Y: u16 = CONTENT_TOP + TITLE_Y_OFFSET;
-
-#[cfg(feature = "x4")]
-const STATUS_W: u16 = 144;
-#[cfg(feature = "x4")]
-const STATUS_X: u16 = SCREEN_W - LARGE_MARGIN - STATUS_W;
-#[cfg(feature = "x4")]
-const FILES_STATUS_Y: u16 = TITLE_Y;
-#[cfg(feature = "x4")]
-const FILES_STATUS_H: u16 = 28;
-#[cfg(feature = "x4")]
-const STATUS_REGION: Region = Region::new(STATUS_X, FILES_STATUS_Y, STATUS_W, FILES_STATUS_H);
-#[cfg(feature = "picco")]
 const STATUS_REGION: Region = Region::new(
     328,
     crate::apps::widgets::touch_layout::HEADER_Y,
@@ -56,31 +35,11 @@ const STATUS_REGION: Region = Region::new(
     crate::apps::widgets::touch_layout::HEADER_H,
 );
 
-#[cfg(feature = "x4")]
-const ROW_H: u16 = 52;
-#[cfg(feature = "x4")]
-const ROW_GAP: u16 = 4;
-#[cfg(feature = "x4")]
-const ROW_STRIDE: u16 = ROW_H + ROW_GAP;
-
-const HEADER_LIST_GAP: u16 = SECTION_GAP;
-
-fn compute_page_size(list_y: u16, _font_height: u16) -> usize {
-    #[cfg(feature = "x4")]
-    let available = SCREEN_H.saturating_sub(list_y);
-    #[cfg(feature = "picco")]
-    {
-        let _ = list_y;
-        return crate::apps::widgets::touch_layout::list_capacity(
-            crate::apps::widgets::touch_layout::row_height(_font_height),
-        )
-        .min(MAX_PAGE_SIZE);
-    }
-    #[cfg(feature = "x4")]
-    {
-        let rows = (available / ROW_STRIDE) as usize;
-        rows.min(MAX_PAGE_SIZE)
-    }
+fn compute_page_size(font_height: u16) -> usize {
+    let row_h = crate::apps::widgets::touch_layout::row_height(font_height);
+    let avail = crate::board::caps::LIST_BOTTOM
+        .saturating_sub(crate::apps::widgets::touch_layout::LIST_TOP);
+    ((avail / row_h.max(1)) as usize).max(1).min(MAX_PAGE_SIZE)
 }
 
 impl Default for FilesApp {
@@ -110,27 +69,21 @@ pub struct FilesApp {
     qa_count: usize,
     pending_delete_file: bool,
     pending_delete_cache: bool,
-    #[cfg(feature = "picco")]
-    covers: [Option<crate::kernel::work_queue::DecodedImage>; MAX_PAGE_SIZE],
-    #[cfg(feature = "picco")]
+    covers: [Option<crate::apps::covers::CoverImage>; MAX_PAGE_SIZE],
     cover_scan_idx: usize,
-    #[cfg(feature = "picco")]
     spinner: u8,
-    #[cfg(feature = "picco")]
     ui_font_idx: u8,
-    #[cfg(feature = "picco")]
     focused: bool,
-    #[cfg(feature = "picco")]
     pressed: Option<usize>,
 }
 
 impl FilesApp {
     pub fn new() -> Self {
         let uf = fonts::UiFonts::for_size(0);
-        let list_y = TITLE_Y + uf.heading.line_height + HEADER_LIST_GAP;
+        let list_y = crate::apps::widgets::touch_layout::LIST_TOP;
         Self {
             entries: [DirEntry::EMPTY; MAX_PAGE_SIZE],
-            page_size: compute_page_size(list_y, uf.body.line_height),
+            page_size: compute_page_size(uf.body.line_height),
             count: 0,
             total: 0,
             scroll: 0,
@@ -147,33 +100,23 @@ impl FilesApp {
             qa_count: 0,
             pending_delete_file: false,
             pending_delete_cache: false,
-            #[cfg(feature = "picco")]
             covers: [const { None }; MAX_PAGE_SIZE],
-            #[cfg(feature = "picco")]
             cover_scan_idx: 0,
-            #[cfg(feature = "picco")]
             spinner: 0,
-            #[cfg(feature = "picco")]
             ui_font_idx: 0,
-            #[cfg(feature = "picco")]
-            focused: false,
-            #[cfg(feature = "picco")]
+            focused: cfg!(feature = "x4"),
             pressed: None,
         }
     }
 
     pub fn set_ui_font_size(&mut self, idx: u8) {
         self.ui_fonts = fonts::UiFonts::for_size(idx);
-        self.list_y = TITLE_Y + self.ui_fonts.heading.line_height + HEADER_LIST_GAP;
-        let page_size = compute_page_size(self.list_y, self.ui_fonts.body.line_height);
-        #[cfg(feature = "picco")]
-        {
-            self.ui_font_idx = idx;
-            self.list_y = crate::apps::widgets::touch_layout::LIST_TOP;
-            if page_size != self.page_size && self.count > 0 {
-                self.selected = self.selected.min(page_size.saturating_sub(1));
-                self.needs_load = true;
-            }
+        self.ui_font_idx = idx;
+        self.list_y = crate::apps::widgets::touch_layout::LIST_TOP;
+        let page_size = compute_page_size(self.ui_fonts.body.line_height);
+        if page_size != self.page_size && self.count > 0 {
+            self.selected = self.selected.min(page_size.saturating_sub(1));
+            self.needs_load = true;
         }
         self.page_size = page_size;
     }
@@ -217,26 +160,23 @@ impl FilesApp {
 
     fn load_page(&mut self, entries: &[DirEntry], total: usize) {
         let n = entries.len().min(self.page_size);
-        #[cfg(feature = "picco")]
-        {
-            for i in 0..n {
-                if i >= self.count
-                    || self.entries[i].name_len != entries[i].name_len
-                    || self.entries[i].name[..self.entries[i].name_len as usize]
-                        != entries[i].name[..entries[i].name_len as usize]
-                {
-                    self.covers[i] = None;
-                    if i < self.cover_scan_idx {
-                        self.cover_scan_idx = i;
-                    }
+        for (i, entry) in entries[..n].iter().enumerate() {
+            if i >= self.count
+                || self.entries[i].name_len != entry.name_len
+                || self.entries[i].name[..self.entries[i].name_len as usize]
+                    != entry.name[..entry.name_len as usize]
+            {
+                self.covers[i] = None;
+                if i < self.cover_scan_idx {
+                    self.cover_scan_idx = i;
                 }
             }
-            for i in n..MAX_PAGE_SIZE {
-                self.covers[i] = None;
-            }
-            if self.cover_scan_idx > n {
-                self.cover_scan_idx = n;
-            }
+        }
+        for i in n..MAX_PAGE_SIZE {
+            self.covers[i] = None;
+        }
+        if self.cover_scan_idx > n {
+            self.cover_scan_idx = n;
         }
         self.entries[..n].clone_from_slice(&entries[..n]);
         self.count = n;
@@ -258,19 +198,10 @@ impl FilesApp {
     }
 
     fn row_region(&self, index: usize) -> Region {
-        #[cfg(feature = "picco")]
-        {
-            return crate::apps::widgets::touch_ui::region(
-                crate::apps::widgets::touch_layout::list_row(index, self.row_height()),
-            );
-        }
-        #[cfg(feature = "x4")]
-        Region::new(
-            LIST_X,
-            self.list_y + index as u16 * (ROW_H + ROW_GAP),
-            LIST_W,
-            ROW_H,
-        )
+        crate::apps::widgets::touch_ui::region(crate::apps::widgets::touch_layout::list_row(
+            index,
+            self.row_height(),
+        ))
     }
 
     fn list_region(&self) -> Region {
@@ -283,14 +214,7 @@ impl FilesApp {
     }
 
     fn row_height(&self) -> u16 {
-        #[cfg(feature = "picco")]
-        {
-            crate::apps::widgets::touch_layout::row_height(self.ui_fonts.body.line_height)
-        }
-        #[cfg(feature = "x4")]
-        {
-            ROW_STRIDE
-        }
+        crate::apps::widgets::touch_layout::row_height(self.ui_fonts.body.line_height)
     }
 
     #[cfg(feature = "picco")]
@@ -462,12 +386,10 @@ impl App<AppId> for FilesApp {
         self.error = None;
         self.title_scan_idx = 0;
         self.title_scanning = true;
-        #[cfg(feature = "picco")]
-        {
-            self.pressed = None;
-            self.covers = [const { None }; MAX_PAGE_SIZE];
-            self.cover_scan_idx = 0;
-        }
+        self.focused = cfg!(feature = "x4");
+        self.pressed = None;
+        self.covers = [const { None }; MAX_PAGE_SIZE];
+        self.cover_scan_idx = 0;
         ctx.mark_dirty(Region::new(
             0,
             CONTENT_TOP,
@@ -479,12 +401,9 @@ impl App<AppId> for FilesApp {
     fn on_exit(&mut self, _shared: &mut AppServices) {
         self.count = 0;
         self.title_scanning = false;
-        #[cfg(feature = "picco")]
-        {
-            self.pressed = None;
-            self.covers = [const { None }; MAX_PAGE_SIZE];
-            self.cover_scan_idx = 0;
-        }
+        self.pressed = None;
+        self.covers = [const { None }; MAX_PAGE_SIZE];
+        self.cover_scan_idx = 0;
     }
 
     fn on_suspend(&mut self, _shared: &mut AppServices) {}
@@ -563,13 +482,10 @@ impl App<AppId> for FilesApp {
                         Ok(()) => log::info!("files: cache deleted for {}", name),
                         Err(e) => log::warn!("files: cache delete failed: {}", e),
                     }
-                    #[cfg(feature = "picco")]
-                    {
-                        crate::apps::covers::delete_cached(k, name);
-                        self.covers[self.selected] = None;
-                        self.cover_scan_idx = self.cover_scan_idx.min(self.selected);
-                        ctx.mark_dirty(self.row_region(self.selected));
-                    }
+                    crate::apps::covers::delete_cached(k, name);
+                    self.covers[self.selected] = None;
+                    self.cover_scan_idx = self.cover_scan_idx.min(self.selected);
+                    ctx.mark_dirty(self.row_region(self.selected));
                 }
             }
             return;
@@ -606,7 +522,6 @@ impl App<AppId> for FilesApp {
             return;
         }
 
-        #[cfg(feature = "picco")]
         if self.cover_scan_idx < self.count {
             let idx = self.cover_scan_idx;
             self.cover_scan_idx += 1;
@@ -623,7 +538,7 @@ impl App<AppId> for FilesApp {
                         k.file_size(name).unwrap_or(0)
                     };
                     if let Some(img) = crate::apps::covers::extract_and_cache(k, name, size)
-                        && let Some(thumb) = crate::apps::covers::scale_1bpp(
+                        && let Some(thumb) = crate::apps::covers::scale_cover(
                             &img,
                             crate::apps::covers::ROW_W,
                             crate::apps::covers::ROW_H,
@@ -648,11 +563,8 @@ impl App<AppId> for FilesApp {
         if self.title_scanning {
             if let Some(dirty) = scan_one_epub_title(shared, k, self.title_scan_idx) {
                 self.title_scan_idx = dirty.next_idx;
-                #[cfg(feature = "picco")]
-                {
-                    self.spinner = self.spinner.wrapping_add(1);
-                    ctx.mark_dirty_coalesced(STATUS_REGION);
-                }
+                self.spinner = self.spinner.wrapping_add(1);
+                ctx.mark_dirty_coalesced(STATUS_REGION);
                 if dirty.resolved {
                     self.needs_load = true;
                     self.title_reload = true;
@@ -660,7 +572,6 @@ impl App<AppId> for FilesApp {
             } else {
                 self.title_scanning = false;
                 log::info!("titles: scan complete");
-                #[cfg(feature = "picco")]
                 ctx.mark_dirty_coalesced(STATUS_REGION);
             }
         }
@@ -762,72 +673,7 @@ impl App<AppId> for FilesApp {
     }
 
     fn draw(&self, strip: &mut StripBuffer) {
-        #[cfg(feature = "picco")]
-        self.draw_touch(strip);
-        #[cfg(feature = "x4")]
-        {
-            let header_region =
-                Region::new(LIST_X, TITLE_Y, HEADER_W, self.ui_fonts.heading.line_height);
-            BitmapLabel::new(header_region, "Files", self.ui_fonts.heading)
-                .alignment(Alignment::CenterLeft)
-                .draw(strip)
-                .unwrap();
-
-            if self.total > 0 {
-                let mut status = BitmapDynLabel::<24>::new(STATUS_REGION, self.ui_fonts.body)
-                    .alignment(Alignment::CenterRight);
-                let _ = write!(status, "{}/{}", self.scroll + self.selected + 1, self.total);
-                if self.title_scanning {
-                    let _ = write!(status, " ...");
-                }
-                status.draw(strip).unwrap();
-            }
-
-            if let Some(e) = self.error {
-                let mut label = BitmapDynLabel::<32>::new(self.row_region(0), self.ui_fonts.body)
-                    .alignment(Alignment::CenterLeft);
-                let _ = core::fmt::Write::write_fmt(&mut label, format_args!("{}", e));
-                label.draw(strip).unwrap();
-                return;
-            }
-
-            if self.count == 0 && self.needs_load {
-                BitmapLabel::new(self.row_region(0), "Loading...", self.ui_fonts.body)
-                    .alignment(Alignment::CenterLeft)
-                    .draw(strip)
-                    .unwrap();
-                return;
-            }
-
-            if self.count == 0 && !self.needs_load {
-                BitmapLabel::new(self.row_region(0), "No files found", self.ui_fonts.body)
-                    .alignment(Alignment::CenterLeft)
-                    .draw(strip)
-                    .unwrap();
-                return;
-            }
-
-            for i in 0..self.page_size {
-                let region = self.row_region(i);
-
-                if i < self.count {
-                    let entry = &self.entries[i];
-                    let name = entry.display_name();
-
-                    BitmapLabel::new(region, name, self.ui_fonts.body)
-                        .alignment(Alignment::CenterLeft)
-                        .inverted(i == self.selected)
-                        .draw(strip)
-                        .unwrap();
-                } else {
-                    region
-                        .to_rect()
-                        .into_styled(PrimitiveStyle::with_fill(BinaryColor::Off))
-                        .draw(strip)
-                        .unwrap();
-                }
-            }
-        }
+        self.draw_list(strip);
     }
 
     fn quick_actions(&self) -> &[QuickAction] {
@@ -847,9 +693,8 @@ impl App<AppId> for FilesApp {
     }
 }
 
-#[cfg(feature = "picco")]
 impl FilesApp {
-    fn draw_touch(&self, strip: &mut StripBuffer) {
+    fn draw_list(&self, strip: &mut StripBuffer) {
         use crate::apps::widgets::touch_ui;
         use crate::ui::Alignment;
         use embedded_graphics::{pixelcolor::BinaryColor, prelude::*, primitives::PrimitiveStyle};
@@ -872,9 +717,9 @@ impl FilesApp {
         }
         touch_ui::header(
             strip,
-            "Files",
+            "Books",
             if busy { "" } else { status.as_str() },
-            true,
+            cfg!(feature = "picco"),
             self.ui_font_idx,
         );
         if busy {

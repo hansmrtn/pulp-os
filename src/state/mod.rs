@@ -9,7 +9,6 @@ pub struct AppServices {
     pub settings: settings::SettingsStore,
     pub bookmarks: bookmarks::BookmarkCache,
     pub library: library::LibraryIndex,
-    #[cfg(feature = "picco")]
     pub pending_jump: Option<(u16, u32)>,
 }
 
@@ -25,7 +24,6 @@ impl AppServices {
             settings: settings::SettingsStore::new(),
             bookmarks: bookmarks::BookmarkCache::new(),
             library: library::LibraryIndex::new(),
-            #[cfg(feature = "picco")]
             pending_jump: None,
         }
     }

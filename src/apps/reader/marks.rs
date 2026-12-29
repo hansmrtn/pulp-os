@@ -24,6 +24,7 @@ impl PageMark {
         snippet_len: 0,
     };
 
+    #[cfg(any(feature = "picco", test))]
     pub fn snippet_str(&self) -> &str {
         core::str::from_utf8(&self.snippet[..self.snippet_len as usize]).unwrap_or("")
     }

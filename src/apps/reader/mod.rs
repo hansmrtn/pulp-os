@@ -1,6 +1,5 @@
 mod epubs;
 pub(in crate::apps) mod images;
-#[cfg(feature = "picco")]
 pub(in crate::apps) mod marks;
 #[cfg(feature = "picco")]
 mod opening;
@@ -272,11 +271,12 @@ const PROGRESS_REGION: Region = Region::new(0, READER_BOTTOM - 5, SCREEN_W, 5);
 const PROGRESS_REGION: Region = Region::new(0, SCREEN_H - 2, SCREEN_W, 2);
 
 pub const QA_FONT_SIZE: u8 = 1;
+pub(super) const QA_BOOKMARK: u8 = 2;
 pub(super) const QA_PREV_CHAPTER: u8 = 3;
 pub(super) const QA_NEXT_CHAPTER: u8 = 4;
 pub(super) const QA_TOC: u8 = 5;
 
-pub(super) const QA_MAX: usize = 4;
+pub(super) const QA_MAX: usize = 5;
 
 // reader state machine:
 // NeedBookmark -> NeedInit -> NeedOpf -> NeedToc -> NeedCache -> NeedIndex -> NeedPage -> Ready
@@ -605,11 +605,8 @@ pub struct ReaderApp {
     pub(super) bat_pct: u8,
     #[cfg(feature = "picco")]
     clock_hm: Option<(u8, u8)>,
-    #[cfg(feature = "picco")]
     marks: marks::BookMarks,
-    #[cfg(feature = "picco")]
     marks_loaded: bool,
-    #[cfg(feature = "picco")]
     marks_dirty: bool,
     #[cfg(feature = "picco")]
     toc_showing_marks: bool,
@@ -721,11 +718,8 @@ impl ReaderApp {
             bat_pct: 0,
             #[cfg(feature = "picco")]
             clock_hm: None,
-            #[cfg(feature = "picco")]
             marks: marks::BookMarks::new(),
-            #[cfg(feature = "picco")]
             marks_loaded: false,
-            #[cfg(feature = "picco")]
             marks_dirty: false,
             #[cfg(feature = "picco")]
             toc_showing_marks: false,
@@ -797,7 +791,6 @@ impl ReaderApp {
         }
     }
 
-    #[cfg(feature = "picco")]
     pub fn change_reading_style(&mut self, font: u8, theme: u8, ctx: &mut AppContext) {
         if self.book_font_size_idx == font && self.reading_theme_idx == theme {
             return;
@@ -835,7 +828,6 @@ impl ReaderApp {
         }
     }
 
-    #[cfg(feature = "picco")]
     pub fn is_reading(&self) -> bool {
         self.state == State::Ready
     }
@@ -845,17 +837,14 @@ impl ReaderApp {
         self.state == State::ShowToc
     }
 
-    #[cfg(feature = "picco")]
     pub fn has_contents(&self) -> bool {
         self.epub.toc.as_ref().is_some_and(|toc| !toc.is_empty()) || !self.marks.is_empty()
     }
 
-    #[cfg(feature = "picco")]
     fn marks_dir_buf(&self) -> [u8; 8] {
         cache::dir_name_for_hash(cache::fnv1a(&self.filename[..self.filename_len]))
     }
 
-    #[cfg(feature = "picco")]
     fn current_page_range(&self) -> (u16, u32, u32) {
         let ch = if self.is_epub { self.epub.chapter } else { 0 };
         let start = self.byte_offset();
@@ -868,13 +857,11 @@ impl ReaderApp {
         (ch, start, end)
     }
 
-    #[cfg(feature = "picco")]
     pub fn is_current_page_bookmarked(&self) -> bool {
         let (ch, start, end) = self.current_page_range();
         self.marks.find_in_range(ch, start, end).is_some()
     }
 
-    #[cfg(feature = "picco")]
     pub fn toggle_page_bookmark(&mut self) -> bool {
         let (ch, start, end) = self.current_page_range();
         let mut snippet = StackFmt::<48>::new();
@@ -883,7 +870,7 @@ impl ReaderApp {
             if !line.is_image() {
                 let raw = &self.pg.buf[line.start as usize..(line.start + line.len) as usize];
                 for &b in raw {
-                    if b >= 0x20 && b < 0x7f && snippet.as_str().len() < 40 {
+                    if (0x20..0x7f).contains(&b) && snippet.as_str().len() < 40 {
                         let _ = snippet.write_char(b as char);
                     }
                 }
@@ -897,7 +884,6 @@ impl ReaderApp {
         added
     }
 
-    #[cfg(feature = "picco")]
     pub fn chapter_controls(&self) -> (bool, bool) {
         (
             self.is_epub && self.epub.chapter > 0,
@@ -1241,6 +1227,17 @@ impl ReaderApp {
         );
         n += 1;
 
+        self.qa_buf[n] = QuickAction::trigger(
+            QA_BOOKMARK,
+            "Bookmark",
+            if self.is_current_page_bookmarked() {
+                "Remove"
+            } else {
+                "Save"
+            },
+        );
+        n += 1;
+
         if self.is_epub && self.epub.spine.len() > 1 {
             self.qa_buf[n] = QuickAction::trigger(QA_PREV_CHAPTER, "Prev Ch", "<<<");
             n += 1;
@@ -1537,15 +1534,12 @@ impl App<AppId> for ReaderApp {
         let n = self.filename_len.min(self.title.len());
         self.title[..n].copy_from_slice(&self.filename[..n]);
         self.title_len = n as u8;
+        self.marks.clear();
+        self.marks_loaded = false;
+        self.marks_dirty = false;
         #[cfg(feature = "picco")]
         {
-            #[cfg(feature = "picco")]
-            {
-                self.marks.clear();
-                self.marks_loaded = false;
-                self.marks_dirty = false;
-                self.toc_showing_marks = false;
-            }
+            self.toc_showing_marks = false;
             self.opening.start(same_book);
             self.epub.meta = EpubMeta::new();
             if let Some((title, _)) = _shared.library.find_title(&self.filename[..len])
@@ -1666,19 +1660,19 @@ impl App<AppId> for ReaderApp {
         shared: &mut AppServices,
         k: &mut KernelHandle<'_>,
     ) {
+        if !self.marks_loaded && self.filename_len > 0 {
+            let dir = self.marks_dir_buf();
+            self.marks.load(k, cache::dir_name_str(&dir));
+            self.marks_loaded = true;
+        }
+        if self.marks_dirty && self.filename_len > 0 {
+            let dir = self.marks_dir_buf();
+            self.marks.save(k, cache::dir_name_str(&dir));
+            self.marks_dirty = false;
+        }
         #[cfg(feature = "picco")]
         {
             self.poll_opening_cover(k);
-            if !self.marks_loaded && self.filename_len > 0 {
-                let dir = self.marks_dir_buf();
-                self.marks.load(k, cache::dir_name_str(&dir));
-                self.marks_loaded = true;
-            }
-            if self.marks_dirty && self.filename_len > 0 {
-                let dir = self.marks_dir_buf();
-                self.marks.save(k, cache::dir_name_str(&dir));
-                self.marks_dirty = false;
-            }
             let tz = shared.settings.system_settings().tz_offset;
             let hm = k.clock_utc().map(|t| t.local_hm(tz));
             if self.clock_hm != hm {
@@ -1701,11 +1695,7 @@ impl App<AppId> for ReaderApp {
         // NeedBookmark always transitions immediately to another state,
         // so handle it first and fall through to the main match.
         if self.state == State::NeedBookmark {
-            #[cfg(feature = "picco")]
-            let jumped = shared.pending_jump.take();
-            #[cfg(feature = "x4")]
-            let jumped: Option<(u16, u32)> = None;
-            if let Some((ch, off)) = jumped {
+            if let Some((ch, off)) = shared.pending_jump.take() {
                 self.restore_offset = Some(off);
                 if self.is_epub {
                     self.epub.chapter = ch;
@@ -2151,6 +2141,11 @@ impl App<AppId> for ReaderApp {
 
     fn on_quick_trigger(&mut self, id: u8, ctx: &mut AppContext, _shared: &mut AppServices) {
         match id {
+            QA_BOOKMARK => {
+                self.toggle_page_bookmark();
+                self.rebuild_quick_actions();
+                ctx.mark_dirty(PAGE_REGION);
+            }
             QA_PREV_CHAPTER => {
                 if self.is_epub && self.epub.chapter > 0 {
                     self.epub.chapter -= 1;
@@ -2281,19 +2276,13 @@ impl App<AppId> for ReaderApp {
             let idx = self.epub.toc_scroll + row;
             if self.toc_showing_marks || !has_toc {
                 if let Some(mark) = self.marks.get(idx).copied() {
-                    if self.is_epub {
-                        if mark.chapter != self.epub.chapter {
-                            self.epub.chapter = mark.chapter;
-                            self.epub.ch_cache = Vec::new();
-                        }
-                        self.reset_paging();
-                        self.restore_offset = Some(mark.byte_offset);
-                        self.state = State::NeedIndex;
-                    } else {
-                        self.reset_paging();
-                        self.restore_offset = Some(mark.byte_offset);
-                        self.state = State::NeedIndex;
+                    if self.is_epub && mark.chapter != self.epub.chapter {
+                        self.epub.chapter = mark.chapter;
+                        self.epub.ch_cache = Vec::new();
                     }
+                    self.reset_paging();
+                    self.restore_offset = Some(mark.byte_offset);
+                    self.state = State::NeedIndex;
                     ctx.mark_dirty(PAGE_REGION);
                 }
                 return Transition::None;
@@ -2507,13 +2496,12 @@ impl App<AppId> for ReaderApp {
             );
         }
 
-        #[cfg(feature = "picco")]
         if self.state == State::Ready && self.is_current_page_bookmarked() {
             crate::apps::widgets::icons::draw(
                 strip,
                 &crate::apps::widgets::icons::BOOKMARK_FILLED,
                 456,
-                8,
+                if cfg!(feature = "picco") { 8 } else { 36 },
                 true,
             );
         }
@@ -2637,6 +2625,10 @@ impl App<AppId> for ReaderApp {
                         img.height,
                     );
                     if img_region.intersects(window) {
+                        let preserve = strip.is_inverted() && img.width >= 96 && img.height >= 48;
+                        if preserve {
+                            crate::apps::widgets::touch_ui::fill(strip, img_region);
+                        }
                         strip.blit_1bpp(
                             &img.data,
                             0,
@@ -2645,7 +2637,7 @@ impl App<AppId> for ReaderApp {
                             img.stride,
                             img_x,
                             img_y,
-                            true,
+                            !preserve,
                         );
                     }
                 }
@@ -2691,6 +2683,19 @@ impl App<AppId> for ReaderApp {
                                 // center vertically within reserved lines
                                 let y_offset = ((reserved_h - blit_h as i32) / 2).max(0);
 
+                                let preserve =
+                                    strip.is_inverted() && img.width >= 96 && blit_h >= 48;
+                                if preserve {
+                                    crate::apps::widgets::touch_ui::fill(
+                                        strip,
+                                        Region::new(
+                                            img_x.max(0) as u16,
+                                            (y_top + y_offset).max(0) as u16,
+                                            img.width,
+                                            blit_h as u16,
+                                        ),
+                                    );
+                                }
                                 strip.blit_1bpp(
                                     &img.data,
                                     0,
@@ -2699,7 +2704,7 @@ impl App<AppId> for ReaderApp {
                                     img.stride,
                                     img_x,
                                     y_top + y_offset,
-                                    true,
+                                    !preserve,
                                 );
                             } else {
                                 let baseline = y_top + ascent;

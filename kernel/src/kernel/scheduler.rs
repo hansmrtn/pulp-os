@@ -460,7 +460,12 @@ impl super::Kernel {
                 break;
             };
 
-            let (mut deferred, sleep, timed_out) = self.busy_wait_with_background(app_mgr).await;
+            #[cfg(feature = "picco")]
+            let allow_bg = !self.epd.has_pending_gray();
+            #[cfg(feature = "x4")]
+            let allow_bg = true;
+            let (mut deferred, sleep, timed_out) =
+                self.busy_wait_with_background(app_mgr, allow_bg).await;
             sleep_requested |= sleep;
             if timed_out {
                 self.recover_display(app_mgr, "partial refresh");
@@ -473,9 +478,14 @@ impl super::Kernel {
             }
             shown = Some("partial");
 
+            #[cfg(feature = "picco")]
+            let skip_finish =
+                !self.epd.has_pending_gray() && (deferred.is_some() || app_mgr.has_redraw());
+            #[cfg(feature = "x4")]
+            let skip_finish = deferred.is_some() || app_mgr.has_redraw();
             let interrupted = deferred.is_some() || app_mgr.has_redraw();
             self.red_stale = interrupted;
-            if !interrupted {
+            if !skip_finish {
                 #[cfg(feature = "x4")]
                 self.epd
                     .partial_phase3_sync(self.strip, &_rs, &|s: &mut StripBuffer| app_mgr.draw(s));
@@ -526,8 +536,12 @@ impl super::Kernel {
             return (None, false);
         }
 
+        #[cfg(feature = "picco")]
+        let allow_bg = !self.epd.has_pending_gray();
+        #[cfg(feature = "x4")]
+        let allow_bg = true;
         let (mut deferred, mut sleep_requested, timed_out) =
-            self.busy_wait_with_background(app_mgr).await;
+            self.busy_wait_with_background(app_mgr, allow_bg).await;
         if timed_out {
             self.recover_display(app_mgr, "full refresh");
             self.apply_deferred(app_mgr, deferred);
@@ -536,8 +550,7 @@ impl super::Kernel {
         self.epd.finish_full_update();
         self.reset_partial_count();
 
-        let interrupted = sleep_requested || deferred.is_some() || app_mgr.has_redraw();
-        let (late, sleep) = self.finish_refresh(app_mgr, interrupted).await;
+        let (late, sleep) = self.finish_refresh(app_mgr, sleep_requested).await;
         sleep_requested |= sleep;
         deferred = deferred.or(late);
         self.apply_deferred(app_mgr, deferred);
@@ -582,7 +595,8 @@ impl super::Kernel {
         if self.epd.has_pending_gray() && !skip_gray {
             let mut failed = !self.epd.start_gray_update();
             if !failed {
-                let (deferred, sleep, timed_out) = self.busy_wait_with_background(app_mgr).await;
+                let (deferred, sleep, timed_out) =
+                    self.busy_wait_with_background(app_mgr, false).await;
                 outcome = (deferred, sleep);
                 failed = timed_out;
             }
@@ -637,6 +651,7 @@ impl super::Kernel {
     async fn busy_wait_with_background<A: AppLayer>(
         &mut self,
         app_mgr: &mut A,
+        allow_background: bool,
     ) -> (Option<Transition<A::Id>>, bool, bool) {
         let mut deferred: Option<Transition<A::Id>> = None;
         let mut sleep_requested = false;
@@ -648,7 +663,7 @@ impl super::Kernel {
                 return (deferred, sleep_requested, true);
             }
 
-            let event = {
+            let event = if allow_background {
                 let mut handle = super::KernelHandle::new(
                     &self.sd,
                     self.sd_ok,
@@ -664,6 +679,12 @@ impl super::Kernel {
                 };
                 let epd = &mut self.epd;
                 let panel = async {
+                    #[cfg(feature = "picco")]
+                    {
+                        let rem = deadline.saturating_duration_since(Instant::now());
+                        let _ = embassy_time::with_timeout(rem, epd.wait_ready_async()).await;
+                    }
+                    #[cfg(feature = "x4")]
                     while epd.is_busy() && Instant::now() < deadline {
                         Timer::after(tick).await;
                     }
@@ -671,6 +692,23 @@ impl super::Kernel {
                 match select3(tasks::next_input(), panel, work).await {
                     Either3::First(event) => Some(event),
                     _ => None,
+                }
+            } else {
+                let epd = &mut self.epd;
+                let panel = async {
+                    #[cfg(feature = "picco")]
+                    {
+                        let rem = deadline.saturating_duration_since(Instant::now());
+                        let _ = embassy_time::with_timeout(rem, epd.wait_ready_async()).await;
+                    }
+                    #[cfg(feature = "x4")]
+                    while epd.is_busy() && Instant::now() < deadline {
+                        Timer::after(tick).await;
+                    }
+                };
+                match select(tasks::next_input(), panel).await {
+                    Either::First(event) => Some(event),
+                    Either::Second(()) => None,
                 }
             };
 
@@ -739,13 +777,13 @@ impl super::Kernel {
             app_mgr.prepare_sleep(&mut handle);
         }
 
-        self.enter_sleep(reason).await;
+        self.enter_sleep(reason, app_mgr.is_inverted()).await;
     }
 
     // Started on an empty battery: say so and go straight back to sleep.
     #[cfg(feature = "picco")]
     pub async fn sleep_empty(&mut self) -> ! {
-        self.enter_sleep("battery empty at boot").await
+        self.enter_sleep("battery empty at boot", false).await
     }
 
     // flush bookmarks, render sleep screen, enter MCU deep sleep;
@@ -753,12 +791,26 @@ impl super::Kernel {
     //
     // uses a custom sleep config that keeps RTC FAST memory powered
     // so session state survives the sleep cycle (~1-2µA extra)
-    async fn enter_sleep(&mut self, reason: &str) -> ! {
+    async fn enter_sleep(&mut self, reason: &str, inverted: bool) -> ! {
         use embedded_graphics::mono_font::MonoTextStyle;
         use embedded_graphics::mono_font::ascii::FONT_9X18;
         use embedded_graphics::pixelcolor::BinaryColor;
         use embedded_graphics::prelude::*;
         use embedded_graphics::text::Text;
+
+        #[cfg(feature = "picco")]
+        let clock_seed = self.clock_utc.map_or(0u64, |t| {
+            ((t.year as u64) << 40)
+                | ((t.month as u64) << 32)
+                | ((t.day as u64) << 24)
+                | ((t.hour as u64) << 16)
+                | ((t.minute as u64) << 8)
+                | (t.second as u64)
+        });
+        #[cfg(feature = "x4")]
+        let clock_seed = 0u64;
+        let seed = clock_seed ^ Instant::now().as_micros();
+        let seq = super::rtc_session::saved_sequence();
 
         let text = if self.battery.is_empty() {
             "Battery empty - connect a charger"
@@ -769,15 +821,30 @@ impl super::Kernel {
 
         self.sd_card_sleep();
 
-        if !self
-            .epd
-            .full_refresh_async(self.strip, &mut self.delay, &|s: &mut StripBuffer| {
+        let sleep_ok = {
+            let draw = |s: &mut StripBuffer| {
+                super::sleep_art::draw(seed, seq, s);
                 let style = MonoTextStyle::new(&FONT_9X18, BinaryColor::On);
                 let x = 240 - text.len() as i32 * 9 / 2;
-                let _ = Text::new(text, Point::new(x, 400), style).draw(s);
-            })
-            .await
-        {
+                let _ = Text::new(text, Point::new(x, 784), style).draw(s);
+                if inverted {
+                    s.invert();
+                }
+            };
+            #[cfg(feature = "picco")]
+            {
+                self.epd
+                    .full_bw_refresh_async(self.strip, &mut self.delay, &draw)
+                    .await
+            }
+            #[cfg(feature = "x4")]
+            {
+                self.epd
+                    .full_refresh_async(self.strip, &mut self.delay, &draw)
+                    .await
+            }
+        };
+        if !sleep_ok {
             log::error!("display: sleep-screen refresh timed out");
         }
         info!("display: sleep screen rendered");

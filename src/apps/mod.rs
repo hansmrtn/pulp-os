@@ -8,7 +8,6 @@ use crate::kernel::KernelHandle;
 use crate::kernel::app::{AppIdType, QuickAction};
 use crate::state::AppServices;
 
-#[cfg(feature = "picco")]
 pub mod covers;
 pub mod files;
 pub mod home;

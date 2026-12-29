@@ -1,20 +1,25 @@
+#[cfg(feature = "picco")]
 use core::fmt::Write;
-use embedded_graphics::{
-    pixelcolor::BinaryColor,
-    prelude::*,
-    primitives::{Circle, PrimitiveStyle},
-};
+#[cfg(feature = "picco")]
+use embedded_graphics::primitives::Circle;
+use embedded_graphics::{pixelcolor::BinaryColor, prelude::*, primitives::PrimitiveStyle};
 
 use super::control_input::{
-    ACTION_H, BRIGHTNESS_REGION, CHAPTER_ROW_Y, ControlAction, ControlHit, ControlPanel,
-    FONT_ROW_Y, ICON_X, MINUS_W, MINUS_X, PLUS_W, PLUS_X, STEP_H, THEME_ROW_Y, TRACK_W, TRACK_X,
-    VALUE_W, VALUE_X, WARMTH_REGION,
+    ACTION_H, CHAPTER_ROW_Y, ControlAction, ControlHit, ControlPanel, FONT_ROW_Y, STEP_H,
+    THEME_ROW_Y,
+};
+#[cfg(feature = "picco")]
+use super::control_input::{
+    BRIGHTNESS_REGION, ICON_X, MINUS_W, MINUS_X, PLUS_W, PLUS_X, TRACK_W, TRACK_X, VALUE_W,
+    VALUE_X, WARMTH_REGION,
 };
 use super::{icons, touch_ui};
 use crate::drivers::strip::StripBuffer;
 use crate::fonts;
 use crate::state::settings::{SystemSettings, reading_theme};
-use crate::ui::{Alignment, Region, stack_fmt::StackFmt};
+#[cfg(feature = "picco")]
+use crate::ui::stack_fmt::StackFmt;
+use crate::ui::{Alignment, Region};
 
 pub use super::touch_ui::region;
 
@@ -29,22 +34,25 @@ impl ControlPanel {
         }
         touch_ui::clear(strip, panel);
 
-        self.draw_slider(
-            strip,
-            BRIGHTNESS_REGION,
-            &icons::SUN,
-            self.levels.brightness,
-            !self.light_on,
-            true,
-        );
-        self.draw_slider(
-            strip,
-            WARMTH_REGION,
-            &icons::WARMTH,
-            self.levels.warmth,
-            false,
-            false,
-        );
+        #[cfg(feature = "picco")]
+        {
+            self.draw_slider(
+                strip,
+                BRIGHTNESS_REGION,
+                &icons::SUN,
+                self.levels.brightness,
+                !self.light_on,
+                true,
+            );
+            self.draw_slider(
+                strip,
+                WARMTH_REGION,
+                &icons::WARMTH,
+                self.levels.warmth,
+                false,
+                false,
+            );
+        }
 
         if self.reading {
             self.draw_stepper(
@@ -111,7 +119,7 @@ impl ControlPanel {
         let utility_y = self.utility_y();
         let invert_label = if settings.inverted { "Light" } else { "Dark" };
         let utilities: [(&str, &[u8; 32], ControlAction); 5] = [
-            ("Files", &icons::BOOK, ControlAction::Books),
+            ("Books", &icons::BOOK, ControlAction::Books),
             (invert_label, &icons::INVERT, ControlAction::Invert),
             ("Refresh", &icons::REFRESH, ControlAction::Refresh),
             ("Settings", &icons::GEAR, ControlAction::Settings),
@@ -137,8 +145,15 @@ impl ControlPanel {
             return;
         }
         let pressed = self.pressed == Some(ControlHit::Action(action));
+        let focused = self.focused == Some(action);
         let highlight = Region::new(rect.x + 2, rect.y + 2, rect.w - 4, rect.h - 4);
         let fg = touch_ui::press_highlight(strip, highlight, pressed);
+        if focused && !pressed {
+            let _ = highlight
+                .to_rect()
+                .into_styled(PrimitiveStyle::with_stroke(BinaryColor::On, 2))
+                .draw(strip);
+        }
         let icon_x = rect.x as i32 + (rect.w as i32 - icons::ICON_SIZE as i32) / 2;
         let icon_y = rect.y as i32 + 6;
         icons::draw(strip, icon, icon_x, icon_y, !pressed);
@@ -165,8 +180,15 @@ impl ControlPanel {
             return;
         }
         let pressed = self.pressed == Some(ControlHit::Action(action));
+        let focused = self.focused == Some(action);
         let highlight = Region::new(rect.x + 2, rect.y + 4, rect.w - 4, rect.h - 8);
         let fg = touch_ui::press_highlight(strip, highlight, pressed);
+        if focused && !pressed {
+            let _ = highlight
+                .to_rect()
+                .into_styled(PrimitiveStyle::with_stroke(BinaryColor::On, 2))
+                .draw(strip);
+        }
         let font = fonts::chrome_font();
         if let Some(bmp) = icon {
             let text_w = font.measure_str(label) as i32;
@@ -192,6 +214,7 @@ impl ControlPanel {
         }
     }
 
+    #[cfg(feature = "picco")]
     #[inline(never)]
     fn draw_slider(
         &self,
@@ -290,6 +313,12 @@ impl ControlPanel {
         inc: ControlAction,
     ) {
         let font = fonts::chrome_font();
+        if self.focused == Some(inc) {
+            let _ = Region::new(16, y + 4, 448, STEP_H - 8)
+                .to_rect()
+                .into_styled(PrimitiveStyle::with_stroke(BinaryColor::On, 2))
+                .draw(strip);
+        }
         touch_ui::text(
             strip,
             Region::new(24, y, 200, STEP_H),

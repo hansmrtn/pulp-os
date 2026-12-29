@@ -1,30 +1,19 @@
+// System settings: data-driven SettingId table shared by Picco and X4.
 use core::fmt::Write as _;
 
-#[cfg(feature = "x4")]
-use embedded_graphics::pixelcolor::BinaryColor;
-#[cfg(feature = "x4")]
-use embedded_graphics::prelude::*;
-#[cfg(feature = "x4")]
-use embedded_graphics::primitives::PrimitiveStyle;
-
+use crate::apps::widgets::{touch_layout, touch_ui};
 use crate::apps::{App, AppContext, AppId, Transition};
 use crate::board::action::{Action, ActionEvent};
-use crate::board::{SCREEN_H, SCREEN_W};
+use crate::board::{SCREEN_H, SCREEN_W, caps};
 use crate::drivers::strip::StripBuffer;
-use crate::fonts;
-use crate::fonts::max_size_idx;
+use crate::fonts::{self, max_size_idx};
 use crate::kernel::KernelHandle;
 use crate::state::AppServices;
 use crate::state::settings::{
     GHOST_CLEAR_STEP, MAX_GHOST_CLEAR, MAX_SLEEP_TIMEOUT, MIN_GHOST_CLEAR, NUM_READING_THEMES,
     SLEEP_TIMEOUT_STEP, SystemSettings, reading_theme,
 };
-use crate::ui::{
-    Alignment, CONTENT_TOP, FULL_CONTENT_W, LARGE_MARGIN, Region, SECTION_GAP, StackFmt, TITLE_Y,
-    wrap_next, wrap_prev,
-};
-#[cfg(feature = "x4")]
-use crate::ui::{BUTTON_BAR_H, BitmapLabel};
+use crate::ui::{Alignment, CONTENT_TOP, Region, StackFmt, wrap_next, wrap_prev};
 
 #[inline]
 fn adjust_idx(v: &mut u8, up: bool, max: u8) {
@@ -37,47 +26,111 @@ fn adjust_idx(v: &mut u8, up: bool, max: u8) {
     }
 }
 
+const ROW_H: u16 = 50;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SettingId {
+    SleepTimeout,
+    GhostClear,
+    BookFont,
+    UiFont,
+    Theme,
+    SwapButtons,
+    #[cfg(feature = "picco")]
+    AntiAlias,
+    Invert,
+    #[cfg(feature = "picco")]
+    SwitchMode,
+    #[cfg(feature = "picco")]
+    Timezone,
+    #[cfg(feature = "picco")]
+    Wifi,
+    Upload,
+    RefreshBooks,
+}
+
+#[cfg(feature = "picco")]
+const ITEMS: &[SettingId] = &[
+    SettingId::SleepTimeout,
+    SettingId::GhostClear,
+    SettingId::BookFont,
+    SettingId::UiFont,
+    SettingId::Theme,
+    SettingId::SwapButtons,
+    SettingId::AntiAlias,
+    SettingId::Invert,
+    SettingId::SwitchMode,
+    SettingId::Timezone,
+    SettingId::Wifi,
+    SettingId::Upload,
+    SettingId::RefreshBooks,
+];
+
 #[cfg(feature = "x4")]
-const ROW_H: u16 = 40;
-#[cfg(feature = "picco")]
-const ROW_H: u16 = 54;
-#[cfg(feature = "x4")]
-const ROW_GAP: u16 = 6;
-#[cfg(feature = "picco")]
-const ROW_GAP: u16 = 0;
-const ROW_STRIDE: u16 = ROW_H + ROW_GAP;
+const ITEMS: &[SettingId] = &[
+    SettingId::SleepTimeout,
+    SettingId::GhostClear,
+    SettingId::BookFont,
+    SettingId::UiFont,
+    SettingId::Theme,
+    SettingId::SwapButtons,
+    SettingId::Invert,
+    SettingId::Upload,
+    SettingId::RefreshBooks,
+];
 
-const LABEL_X: u16 = LARGE_MARGIN;
-const LABEL_W: u16 = 160;
-const COL_GAP: u16 = 8;
-#[cfg(feature = "x4")]
-const VALUE_X: u16 = LABEL_X + LABEL_W + COL_GAP;
-const VALUE_W: u16 = FULL_CONTENT_W - LABEL_W - COL_GAP;
+impl SettingId {
+    fn label(self) -> &'static str {
+        match self {
+            Self::SleepTimeout => "Sleep After",
+            Self::GhostClear => "Ghost Clear",
+            Self::BookFont => "Book Font",
+            Self::UiFont => "UI Font",
+            Self::Theme => "Theme",
+            Self::SwapButtons => "Swap Buttons",
+            #[cfg(feature = "picco")]
+            Self::AntiAlias => "Anti-Alias",
+            Self::Invert => "Invert",
+            #[cfg(feature = "picco")]
+            Self::SwitchMode => "Switch",
+            #[cfg(feature = "picco")]
+            Self::Timezone => "Timezone",
+            #[cfg(feature = "picco")]
+            Self::Wifi => "Wi-Fi",
+            Self::Upload => "Upload",
+            Self::RefreshBooks => "Refresh Books",
+        }
+    }
 
-#[cfg(feature = "x4")]
-const INVERT_ITEM: usize = 6;
-#[cfg(feature = "picco")]
-const INVERT_ITEM: usize = 7;
+    fn is_stepper(self) -> bool {
+        matches!(
+            self,
+            Self::SleepTimeout | Self::GhostClear | Self::BookFont | Self::UiFont | Self::Theme
+        ) || {
+            #[cfg(feature = "picco")]
+            {
+                self == Self::Timezone
+            }
+            #[cfg(feature = "x4")]
+            {
+                false
+            }
+        }
+    }
 
-#[cfg(feature = "picco")]
-const SWITCH_ITEM: usize = 8;
-
-#[cfg(feature = "picco")]
-const TZ_ITEM: usize = 9;
-
-#[cfg(feature = "picco")]
-const WIFI_ITEM: usize = 10;
-
-#[cfg(feature = "x4")]
-const REFRESH_ITEM: usize = 7;
-#[cfg(feature = "picco")]
-const REFRESH_ITEM: usize = 11;
-
-#[cfg(feature = "x4")]
-const NUM_ITEMS: usize = 8;
-#[cfg(feature = "picco")]
-const NUM_ITEMS: usize = 12;
-const HEADING_ITEMS_GAP: u16 = SECTION_GAP;
+    fn needs_full_redraw(self) -> bool {
+        matches!(self, Self::UiFont | Self::Invert) || {
+            #[cfg(feature = "picco")]
+            {
+                matches!(self, Self::AntiAlias | Self::Wifi)
+            }
+            #[cfg(feature = "x4")]
+            {
+                false
+            }
+        }
+    }
+}
 
 #[cfg(feature = "picco")]
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -104,13 +157,9 @@ pub struct SettingsApp {
     scroll: usize,
     settings_view: SystemSettings,
     ui_fonts: fonts::UiFonts,
-    items_top: u16,
-    rescan: RescanState,
-    #[cfg(feature = "picco")]
     ui_font_idx: u8,
-    #[cfg(feature = "picco")]
+    rescan: RescanState,
     focused: bool,
-    #[cfg(feature = "picco")]
     pressed: Option<(usize, i8)>,
     #[cfg(feature = "picco")]
     wifi_ssid_view: [u8; 32],
@@ -134,19 +183,14 @@ impl Default for SettingsApp {
 
 impl SettingsApp {
     pub fn new() -> Self {
-        let uf = fonts::UiFonts::for_size(0);
         Self {
             selected: 0,
             scroll: 0,
             settings_view: SystemSettings::defaults(),
-            ui_fonts: uf,
-            items_top: TITLE_Y + uf.heading.line_height + HEADING_ITEMS_GAP,
-            rescan: RescanState::Idle,
-            #[cfg(feature = "picco")]
+            ui_fonts: fonts::UiFonts::for_size(0),
             ui_font_idx: 0,
-            #[cfg(feature = "picco")]
-            focused: false,
-            #[cfg(feature = "picco")]
+            rescan: RescanState::Idle,
+            focused: !caps::HAS_TOUCH,
             pressed: None,
             #[cfg(feature = "picco")]
             wifi_ssid_view: [0; 32],
@@ -165,111 +209,96 @@ impl SettingsApp {
 
     pub fn set_ui_font_size(&mut self, idx: u8) {
         self.ui_fonts = fonts::UiFonts::for_size(idx);
-        self.items_top = TITLE_Y + self.ui_fonts.heading.line_height + HEADING_ITEMS_GAP;
-        #[cfg(feature = "picco")]
-        {
-            self.items_top = crate::apps::widgets::touch_layout::LIST_TOP;
-            self.ui_font_idx = idx;
-        }
+        self.ui_font_idx = idx;
     }
 
     fn visible_items(&self) -> usize {
-        #[cfg(feature = "x4")]
-        let avail = SCREEN_H.saturating_sub(self.items_top + BUTTON_BAR_H);
-        #[cfg(feature = "picco")]
-        let avail = crate::apps::widgets::touch_layout::LIST_BOTTOM.saturating_sub(self.items_top);
-        let count = (avail / ROW_STRIDE) as usize;
-        count.clamp(1, NUM_ITEMS)
+        let avail = caps::LIST_BOTTOM.saturating_sub(touch_layout::LIST_TOP);
+        ((avail / ROW_H) as usize).clamp(1, ITEMS.len())
     }
 
-    fn item_label(i: usize) -> &'static str {
-        match i {
-            0 => "Sleep After",
-            1 => "Ghost Clear",
-            2 => "Book Font",
-            3 => "UI Font",
-            4 => "Theme",
-            5 => "Swap Buttons",
-            #[cfg(feature = "picco")]
-            6 => "Anti-Alias",
-            i if i == INVERT_ITEM => "Invert",
-            #[cfg(feature = "picco")]
-            i if i == SWITCH_ITEM => "Switch",
-            #[cfg(feature = "picco")]
-            i if i == TZ_ITEM => "Timezone",
-            #[cfg(feature = "picco")]
-            i if i == WIFI_ITEM => "Wi-Fi",
-            i if i == REFRESH_ITEM => "Refresh Books",
-            _ => "",
+    fn row_region(&self, vi: usize) -> Region {
+        Region::new(16, touch_layout::LIST_TOP + vi as u16 * ROW_H, 448, ROW_H)
+    }
+
+    fn value_region(&self, vi: usize) -> Region {
+        Region::new(248, touch_layout::LIST_TOP + vi as u16 * ROW_H, 208, ROW_H)
+    }
+
+    fn list_region(&self) -> Region {
+        Region::new(
+            16,
+            touch_layout::LIST_TOP,
+            448,
+            self.visible_items() as u16 * ROW_H,
+        )
+    }
+
+    fn scroll_into_view(&mut self) {
+        let vis = self.visible_items();
+        if self.selected < self.scroll {
+            self.scroll = self.selected;
+        } else if self.selected >= self.scroll + vis {
+            self.scroll = self.selected + 1 - vis;
         }
     }
 
-    fn format_value(&self, i: usize, buf: &mut StackFmt<20>) {
-        let settings = &self.settings_view;
+    fn format_value(&self, id: SettingId, buf: &mut StackFmt<20>) {
+        let s = &self.settings_view;
         buf.clear();
-        match i {
-            0 => {
-                if settings.sleep_timeout == 0 {
+        match id {
+            SettingId::SleepTimeout => {
+                if s.sleep_timeout == 0 {
                     let _ = write!(buf, "Never");
                 } else {
-                    let _ = write!(buf, "{} min", settings.sleep_timeout);
+                    let _ = write!(buf, "{} min", s.sleep_timeout);
                 }
             }
-            1 => {
-                let _ = write!(buf, "Every {}", settings.ghost_clear_every);
+            SettingId::GhostClear => {
+                let _ = write!(buf, "Every {}", s.ghost_clear_every);
             }
-            2 => {
-                let _ = write!(
-                    buf,
-                    "{}",
-                    fonts::font_size_name(settings.book_font_size_idx)
-                );
+            SettingId::BookFont => {
+                let _ = write!(buf, "{}", fonts::font_size_name(s.book_font_size_idx));
             }
-            3 => {
-                let _ = write!(buf, "{}", fonts::font_size_name(settings.ui_font_size_idx));
+            SettingId::UiFont => {
+                let _ = write!(buf, "{}", fonts::font_size_name(s.ui_font_size_idx));
             }
-            4 => {
-                let theme = reading_theme(settings.reading_theme);
-                let _ = write!(buf, "{}", theme.name);
+            SettingId::Theme => {
+                let _ = write!(buf, "{}", reading_theme(s.reading_theme).name);
             }
-            5 => {
-                let _ = write!(buf, "{}", if settings.swap_buttons { "Yes" } else { "No" });
+            SettingId::SwapButtons => {
+                let _ = write!(buf, "{}", if s.swap_buttons { "Yes" } else { "No" });
             }
             #[cfg(feature = "picco")]
-            6 => {
-                let _ = write!(buf, "{}", if settings.anti_alias { "On" } else { "Off" });
+            SettingId::AntiAlias => {
+                let _ = write!(buf, "{}", if s.anti_alias { "On" } else { "Off" });
             }
-            i if i == INVERT_ITEM => {
-                let _ = write!(buf, "{}", if settings.inverted { "On" } else { "Off" });
-            }
-            #[cfg(feature = "picco")]
-            i if i == SWITCH_ITEM => {
-                let _ = write!(
-                    buf,
-                    "{}",
-                    if settings.switch_invert {
-                        "Invert"
-                    } else {
-                        "Light"
-                    }
-                );
+            SettingId::Invert => {
+                let _ = write!(buf, "{}", if s.inverted { "On" } else { "Off" });
             }
             #[cfg(feature = "picco")]
-            i if i == TZ_ITEM => {
-                let _ = write!(buf, "UTC{:+}", settings.tz_offset);
+            SettingId::SwitchMode => {
+                let _ = write!(buf, "{}", if s.switch_invert { "Invert" } else { "Light" });
             }
             #[cfg(feature = "picco")]
-            i if i == WIFI_ITEM => {
+            SettingId::Timezone => {
+                let _ = write!(buf, "UTC{:+}", s.tz_offset);
+            }
+            #[cfg(feature = "picco")]
+            SettingId::Wifi => {
                 if self.wifi_ssid_len > 0 {
-                    let s =
+                    let ssid =
                         core::str::from_utf8(&self.wifi_ssid_view[..self.wifi_ssid_len as usize])
                             .unwrap_or("Set");
-                    let _ = write!(buf, "{}", s);
+                    let _ = write!(buf, "{}", ssid);
                 } else {
                     let _ = write!(buf, "Set");
                 }
             }
-            i if i == REFRESH_ITEM => match self.rescan {
+            SettingId::Upload => {
+                let _ = write!(buf, "Start");
+            }
+            SettingId::RefreshBooks => match self.rescan {
                 RescanState::Idle => {
                     let _ = write!(buf, "Run");
                 }
@@ -283,67 +312,57 @@ impl SettingsApp {
                     let _ = write!(buf, "Done ({})", n);
                 }
             },
-            _ => {}
         }
     }
 
     fn adjust(&mut self, shared: &mut AppServices, up: bool) {
-        let settings = shared.settings.system_settings_mut();
-        match self.selected {
-            0 => {
-                settings.sleep_timeout = if up {
-                    match settings.sleep_timeout {
+        let id = ITEMS[self.selected];
+        let s = shared.settings.system_settings_mut();
+        match id {
+            SettingId::SleepTimeout => {
+                s.sleep_timeout = if up {
+                    match s.sleep_timeout {
                         0 => SLEEP_TIMEOUT_STEP,
                         t if t >= MAX_SLEEP_TIMEOUT => MAX_SLEEP_TIMEOUT,
                         t => t + SLEEP_TIMEOUT_STEP,
                     }
                 } else {
-                    match settings.sleep_timeout {
+                    match s.sleep_timeout {
                         t if t <= SLEEP_TIMEOUT_STEP => 0,
                         t => t - SLEEP_TIMEOUT_STEP,
                     }
                 };
             }
-            1 => {
-                settings.ghost_clear_every = if up {
-                    settings
-                        .ghost_clear_every
+            SettingId::GhostClear => {
+                s.ghost_clear_every = if up {
+                    s.ghost_clear_every
                         .saturating_add(GHOST_CLEAR_STEP)
                         .min(MAX_GHOST_CLEAR)
                 } else {
-                    settings
-                        .ghost_clear_every
+                    s.ghost_clear_every
                         .saturating_sub(GHOST_CLEAR_STEP)
                         .max(MIN_GHOST_CLEAR)
                 };
             }
-            2 => adjust_idx(&mut settings.book_font_size_idx, up, max_size_idx()),
-            3 => adjust_idx(&mut settings.ui_font_size_idx, up, max_size_idx()),
-            4 => adjust_idx(&mut settings.reading_theme, up, NUM_READING_THEMES - 1),
-            5 => {
-                settings.swap_buttons = !settings.swap_buttons;
-            }
+            SettingId::BookFont => adjust_idx(&mut s.book_font_size_idx, up, max_size_idx()),
+            SettingId::UiFont => adjust_idx(&mut s.ui_font_size_idx, up, max_size_idx()),
+            SettingId::Theme => adjust_idx(&mut s.reading_theme, up, NUM_READING_THEMES - 1),
+            SettingId::SwapButtons => s.swap_buttons = !s.swap_buttons,
             #[cfg(feature = "picco")]
-            6 => {
-                settings.anti_alias = !settings.anti_alias;
-            }
-            i if i == INVERT_ITEM => {
-                settings.inverted = !settings.inverted;
-            }
+            SettingId::AntiAlias => s.anti_alias = !s.anti_alias,
+            SettingId::Invert => s.inverted = !s.inverted,
             #[cfg(feature = "picco")]
-            i if i == SWITCH_ITEM => {
-                settings.switch_invert = !settings.switch_invert;
-            }
+            SettingId::SwitchMode => s.switch_invert = !s.switch_invert,
             #[cfg(feature = "picco")]
-            i if i == TZ_ITEM => {
-                settings.tz_offset = if up {
-                    (settings.tz_offset + 1).min(14)
+            SettingId::Timezone => {
+                s.tz_offset = if up {
+                    (s.tz_offset + 1).min(14)
                 } else {
-                    (settings.tz_offset - 1).max(-12)
+                    (s.tz_offset - 1).max(-12)
                 };
             }
             #[cfg(feature = "picco")]
-            i if i == WIFI_ITEM => {
+            SettingId::Wifi => {
                 let cur = shared.settings.wifi_config().ssid();
                 self.keyboard.open(
                     "Wi-Fi Name",
@@ -354,7 +373,8 @@ impl SettingsApp {
                 self.wifi_edit = WifiEdit::Ssid;
                 return;
             }
-            i if i == REFRESH_ITEM => {
+            SettingId::Upload => return,
+            SettingId::RefreshBooks => {
                 if !matches!(
                     self.rescan,
                     RescanState::Start | RescanState::Scanning { .. }
@@ -363,89 +383,19 @@ impl SettingsApp {
                 }
                 return;
             }
-            _ => return,
         }
-        self.settings_view = *settings;
-        #[cfg(feature = "picco")]
-        if self.selected == 3 {
+        self.settings_view = *s;
+        if id == SettingId::UiFont {
             self.set_ui_font_size(self.settings_view.ui_font_size_idx);
         }
         shared.settings.mark_dirty();
     }
 
-    fn scroll_into_view(&mut self) {
-        let vis = self.visible_items();
-        if self.selected < self.scroll {
-            self.scroll = self.selected;
-        } else if self.selected >= self.scroll + vis {
-            self.scroll = self.selected + 1 - vis;
-        }
+    fn refresh_item_index() -> Option<usize> {
+        ITEMS.iter().position(|&id| id == SettingId::RefreshBooks)
     }
 
-    #[inline]
-    #[cfg(feature = "x4")]
-    fn label_region(&self, visible_idx: usize) -> Region {
-        Region::new(
-            LABEL_X,
-            self.items_top + visible_idx as u16 * ROW_STRIDE,
-            LABEL_W,
-            ROW_H,
-        )
-    }
-
-    #[inline]
-    fn value_region(&self, visible_idx: usize) -> Region {
-        #[cfg(feature = "picco")]
-        {
-            return Region::new(
-                248,
-                self.items_top + visible_idx as u16 * ROW_STRIDE,
-                208,
-                ROW_H,
-            );
-        }
-        #[cfg(feature = "x4")]
-        Region::new(
-            VALUE_X,
-            self.items_top + visible_idx as u16 * ROW_STRIDE,
-            VALUE_W,
-            ROW_H,
-        )
-    }
-
-    #[inline]
-    fn row_region(&self, visible_idx: usize) -> Region {
-        #[cfg(feature = "picco")]
-        {
-            return Region::new(
-                16,
-                self.items_top + visible_idx as u16 * ROW_STRIDE,
-                448,
-                ROW_H,
-            );
-        }
-        #[cfg(feature = "x4")]
-        Region::new(
-            LABEL_X,
-            self.items_top + visible_idx as u16 * ROW_STRIDE,
-            LABEL_W + COL_GAP + VALUE_W,
-            ROW_H,
-        )
-    }
-
-    fn list_region(&self) -> Region {
-        let vis = self.visible_items();
-        Region::new(
-            LABEL_X,
-            self.items_top,
-            LABEL_W + COL_GAP + VALUE_W,
-            vis as u16 * ROW_STRIDE,
-        )
-    }
-}
-
-#[cfg(feature = "picco")]
-impl SettingsApp {
+    #[cfg(feature = "picco")]
     fn sync_wifi_view(&mut self, shared: &AppServices) {
         let s = shared.settings.wifi_config().ssid().as_bytes();
         let n = s.len().min(self.wifi_ssid_view.len());
@@ -453,25 +403,28 @@ impl SettingsApp {
         self.wifi_ssid_len = n as u8;
     }
 
+    #[cfg(feature = "picco")]
     pub fn has_wifi_sync_request(&self) -> bool {
         self.wifi_sync_pending
     }
 
+    #[cfg(feature = "picco")]
     pub fn take_wifi_sync_request(&mut self) -> bool {
         core::mem::take(&mut self.wifi_sync_pending)
     }
 
-    fn draw_touch(&self, strip: &mut StripBuffer) {
-        use crate::apps::widgets::touch_ui;
+    fn draw_list(&self, strip: &mut StripBuffer) {
+        #[cfg(feature = "picco")]
         if self.keyboard.is_active() {
             self.keyboard.draw(strip, self.ui_font_idx);
             return;
         }
-        touch_ui::header(strip, "Settings", "", true, self.ui_font_idx);
+        touch_ui::header(strip, "Settings", "", caps::HAS_TOUCH, self.ui_font_idx);
         let font = fonts::body_font(self.ui_font_idx.min(2));
         let mut value = StackFmt::<20>::new();
-        for vi in 0..self.visible_items().min(NUM_ITEMS - self.scroll) {
+        for vi in 0..self.visible_items().min(ITEMS.len() - self.scroll) {
             let i = self.scroll + vi;
+            let id = ITEMS[i];
             let rect = self.row_region(vi);
             if !rect.intersects(strip.logical_window()) {
                 continue;
@@ -488,33 +441,23 @@ impl SettingsApp {
             touch_ui::text(
                 strip,
                 Region::new(36, rect.y, 208, rect.h),
-                Self::item_label(i),
+                id.label(),
                 font,
                 Alignment::CenterLeft,
             );
             let stepper = self.value_region(vi);
-            self.format_value(i, &mut value);
-            if i >= 5 && i != TZ_ITEM {
-                let val_rect = Region::new(stepper.x + 40, stepper.y + 10, 128, stepper.h - 20);
-                if i == REFRESH_ITEM
-                    && let RescanState::Start | RescanState::Scanning { .. } = self.rescan
-                {
-                    let frame = match self.rescan {
-                        RescanState::Scanning { done, .. } => done as u8,
-                        _ => 0,
-                    };
-                    touch_ui::loading_box(strip, val_rect, value.as_str(), frame);
-                } else {
-                    touch_ui::button(
-                        strip,
-                        val_rect,
-                        value.as_str(),
-                        font,
-                        self.pressed == Some((vi, 0)),
-                    );
-                }
-            } else {
-                let dec_rect = Region::new(stepper.x, stepper.y + 10, 40, stepper.h - 20);
+            self.format_value(id, &mut value);
+            if id == SettingId::RefreshBooks
+                && let RescanState::Start | RescanState::Scanning { .. } = self.rescan
+            {
+                let frame = match self.rescan {
+                    RescanState::Scanning { done, .. } => done as u8,
+                    _ => 0,
+                };
+                let box_rect = Region::new(stepper.x + 40, stepper.y + 6, 128, stepper.h - 12);
+                touch_ui::loading_box(strip, box_rect, value.as_str(), frame);
+            } else if id.is_stepper() {
+                let dec_rect = Region::new(stepper.x, stepper.y + 8, 40, stepper.h - 16);
                 touch_ui::button(strip, dec_rect, "<", font, self.pressed == Some((vi, -1)));
                 touch_ui::text(
                     strip,
@@ -523,8 +466,17 @@ impl SettingsApp {
                     font,
                     Alignment::Center,
                 );
-                let inc_rect = Region::new(stepper.x + 168, stepper.y + 10, 40, stepper.h - 20);
+                let inc_rect = Region::new(stepper.x + 168, stepper.y + 8, 40, stepper.h - 16);
                 touch_ui::button(strip, inc_rect, ">", font, self.pressed == Some((vi, 1)));
+            } else {
+                let val_rect = Region::new(stepper.x + 40, stepper.y + 8, 128, stepper.h - 16);
+                touch_ui::button(
+                    strip,
+                    val_rect,
+                    value.as_str(),
+                    font,
+                    self.pressed == Some((vi, 0)),
+                );
             }
         }
     }
@@ -540,10 +492,10 @@ impl App<AppId> for SettingsApp {
         self.selected = 0;
         self.scroll = 0;
         self.rescan = RescanState::Idle;
+        self.focused = !caps::HAS_TOUCH;
+        self.pressed = None;
         #[cfg(feature = "picco")]
         {
-            self.focused = false;
-            self.pressed = None;
             self.wifi_edit = WifiEdit::None;
             self.wifi_save_pending = false;
             self.keyboard.close();
@@ -560,12 +512,27 @@ impl App<AppId> for SettingsApp {
 
     fn on_exit(&mut self, _shared: &mut AppServices) {
         self.rescan = RescanState::Idle;
+        self.pressed = None;
         #[cfg(feature = "picco")]
         {
-            self.pressed = None;
             self.wifi_edit = WifiEdit::None;
             self.keyboard.close();
         }
+    }
+
+    fn on_resume(
+        &mut self,
+        ctx: &mut AppContext,
+        shared: &mut AppServices,
+        _k: &mut KernelHandle<'_>,
+    ) {
+        self.settings_view = *shared.settings.system_settings();
+        ctx.mark_dirty(Region::new(
+            0,
+            CONTENT_TOP,
+            SCREEN_W,
+            SCREEN_H - CONTENT_TOP,
+        ));
     }
 
     async fn background(
@@ -598,8 +565,10 @@ impl App<AppId> for SettingsApp {
                         total,
                     }
                 };
-                if (self.scroll..self.scroll + self.visible_items()).contains(&REFRESH_ITEM) {
-                    ctx.mark_dirty(self.value_region(REFRESH_ITEM - self.scroll));
+                if let Some(ri) = Self::refresh_item_index()
+                    && (self.scroll..self.scroll + self.visible_items()).contains(&ri)
+                {
+                    ctx.mark_dirty(self.value_region(ri - self.scroll));
                 }
             }
             RescanState::Scanning {
@@ -612,47 +581,29 @@ impl App<AppId> for SettingsApp {
                 {
                     let name = core::str::from_utf8(&name_buf[..name_len as usize]).unwrap_or("");
                     crate::apps::files::scan_epub_title_entry(shared, k, idx, name);
-                    #[cfg(feature = "picco")]
-                    {
-                        let size = if entry_size > 0 {
-                            entry_size
-                        } else {
-                            k.file_size(name).unwrap_or(0)
-                        };
-                        crate::apps::covers::delete_cached(k, name);
-                        let _ = crate::apps::covers::extract_and_cache(k, name, size);
-                    }
-                    let _ = entry_size;
-                    let done = done + 1;
+                    let size = if entry_size > 0 {
+                        entry_size
+                    } else {
+                        k.file_size(name).unwrap_or(0)
+                    };
+                    crate::apps::covers::delete_cached(k, name);
+                    let _ = crate::apps::covers::extract_and_cache(k, name, size);
                     self.rescan = RescanState::Scanning {
                         next_idx: idx + 1,
-                        done,
+                        done: done + 1,
                         total,
                     };
                 } else {
                     log::info!("settings: library refresh complete ({} books)", done);
                     self.rescan = RescanState::Done(done);
                 }
-                if (self.scroll..self.scroll + self.visible_items()).contains(&REFRESH_ITEM) {
-                    ctx.mark_dirty(self.value_region(REFRESH_ITEM - self.scroll));
+                if let Some(ri) = Self::refresh_item_index()
+                    && (self.scroll..self.scroll + self.visible_items()).contains(&ri)
+                {
+                    ctx.mark_dirty(self.value_region(ri - self.scroll));
                 }
             }
         }
-    }
-
-    fn on_resume(
-        &mut self,
-        ctx: &mut AppContext,
-        shared: &mut AppServices,
-        _k: &mut KernelHandle<'_>,
-    ) {
-        self.settings_view = *shared.settings.system_settings();
-        ctx.mark_dirty(Region::new(
-            0,
-            CONTENT_TOP,
-            SCREEN_W,
-            SCREEN_H - CONTENT_TOP,
-        ));
     }
 
     fn on_event(
@@ -661,7 +612,6 @@ impl App<AppId> for SettingsApp {
         ctx: &mut AppContext,
         shared: &mut AppServices,
     ) -> Transition {
-        #[cfg(feature = "picco")]
         if matches!(event, ActionEvent::Press(Action::Next | Action::Prev)) {
             self.focused = true;
         }
@@ -685,14 +635,14 @@ impl App<AppId> for SettingsApp {
                 let old_selected = self.selected;
                 let old_scroll = self.scroll;
                 self.selected = if forward {
-                    wrap_next(self.selected, NUM_ITEMS)
+                    wrap_next(self.selected, ITEMS.len())
                 } else {
-                    wrap_prev(self.selected, NUM_ITEMS)
+                    wrap_prev(self.selected, ITEMS.len())
                 };
                 if forward && self.selected < old_selected {
                     self.scroll = 0;
                 } else if !forward && self.selected > old_selected {
-                    self.scroll = NUM_ITEMS.saturating_sub(vis);
+                    self.scroll = ITEMS.len().saturating_sub(vis);
                 } else {
                     self.scroll_into_view();
                 }
@@ -705,15 +655,30 @@ impl App<AppId> for SettingsApp {
                 Transition::None
             }
 
-            ActionEvent::Press(Action::NextJump) | ActionEvent::Repeat(Action::NextJump) => {
+            ActionEvent::Press(Action::Select)
+            | ActionEvent::Press(Action::NextJump)
+            | ActionEvent::Repeat(Action::NextJump) => {
+                let id = ITEMS[self.selected];
+                if id == SettingId::Upload {
+                    return Transition::Push(AppId::Upload);
+                }
                 self.adjust(shared, true);
-                ctx.mark_dirty(self.value_region(self.selected - self.scroll));
+                if id.needs_full_redraw() {
+                    ctx.request_full_redraw();
+                } else {
+                    ctx.mark_dirty(self.row_region(self.selected - self.scroll));
+                }
                 Transition::None
             }
 
             ActionEvent::Press(Action::PrevJump) | ActionEvent::Repeat(Action::PrevJump) => {
+                let id = ITEMS[self.selected];
                 self.adjust(shared, false);
-                ctx.mark_dirty(self.value_region(self.selected - self.scroll));
+                if id.needs_full_redraw() {
+                    ctx.request_full_redraw();
+                } else {
+                    ctx.mark_dirty(self.row_region(self.selected - self.scroll));
+                }
                 Transition::None
             }
 
@@ -722,55 +687,7 @@ impl App<AppId> for SettingsApp {
     }
 
     fn draw(&self, strip: &mut StripBuffer) {
-        #[cfg(feature = "picco")]
-        self.draw_touch(strip);
-        #[cfg(feature = "x4")]
-        {
-            let title_region = Region::new(
-                LARGE_MARGIN,
-                TITLE_Y,
-                FULL_CONTENT_W,
-                self.ui_fonts.heading.line_height,
-            );
-            BitmapLabel::new(title_region, "Settings", self.ui_fonts.heading)
-                .alignment(Alignment::CenterLeft)
-                .draw(strip)
-                .unwrap();
-
-            let vis = self.visible_items();
-            let visible_count = vis.min(NUM_ITEMS - self.scroll);
-            let mut val_buf = StackFmt::<20>::new();
-
-            for vi in 0..visible_count {
-                let item_idx = self.scroll + vi;
-                let selected = item_idx == self.selected;
-
-                BitmapLabel::new(
-                    self.label_region(vi),
-                    Self::item_label(item_idx),
-                    self.ui_fonts.body,
-                )
-                .alignment(Alignment::CenterLeft)
-                .inverted(selected)
-                .draw(strip)
-                .unwrap();
-
-                self.format_value(item_idx, &mut val_buf);
-                BitmapLabel::new(self.value_region(vi), val_buf.as_str(), self.ui_fonts.body)
-                    .alignment(Alignment::Center)
-                    .inverted(selected)
-                    .draw(strip)
-                    .unwrap();
-            }
-
-            for vi in visible_count..vis {
-                self.row_region(vi)
-                    .to_rect()
-                    .into_styled(PrimitiveStyle::with_fill(BinaryColor::Off))
-                    .draw(strip)
-                    .unwrap();
-            }
-        }
+        self.draw_list(strip);
     }
 
     #[cfg(feature = "picco")]
@@ -830,25 +747,29 @@ impl App<AppId> for SettingsApp {
         self.focused = false;
         self.clear_touch_press(ctx);
         let point = Region::new(x, y, 1, 1);
-        for vi in 0..self.visible_items().min(NUM_ITEMS - self.scroll) {
+        for vi in 0..self.visible_items().min(ITEMS.len() - self.scroll) {
             let value = self.value_region(vi);
             let item = self.scroll + vi;
-            let is_stepper = item < 5 || item == TZ_ITEM;
+            let id = ITEMS[item];
+            let is_stepper = id.is_stepper();
             if value.contains(point) || (!is_stepper && self.row_region(vi).contains(point)) {
                 let up = x >= value.x + value.w - 84;
                 if is_stepper && x >= value.x + 84 && !up {
                     return Transition::None;
                 }
                 let old = self.selected;
-                self.selected = self.scroll + vi;
+                self.selected = item;
                 if old != self.selected
                     && (self.scroll..self.scroll + self.visible_items()).contains(&old)
                 {
                     ctx.mark_dirty(self.row_region(old - self.scroll));
                 }
+                if id == SettingId::Upload {
+                    return Transition::Push(AppId::Upload);
+                }
                 self.adjust(shared, up);
-                if item == 3 || item == 6 || item == INVERT_ITEM || item == WIFI_ITEM {
-                    ctx.mark_dirty(Region::new(0, 0, SCREEN_W, SCREEN_H));
+                if id.needs_full_redraw() {
+                    ctx.request_full_redraw();
                 } else {
                     ctx.mark_dirty(self.row_region(vi));
                 }
@@ -868,15 +789,14 @@ impl App<AppId> for SettingsApp {
         }
         let point = Region::new(x, y, 1, 1);
         let mut next = None;
-        for vi in 0..self.visible_items().min(NUM_ITEMS - self.scroll) {
+        for vi in 0..self.visible_items().min(ITEMS.len() - self.scroll) {
             let value = self.value_region(vi);
-            let item = self.scroll + vi;
-            let is_stepper = item < 5 || item == TZ_ITEM;
-            if !is_stepper && (value.contains(point) || self.row_region(vi).contains(point)) {
+            let id = ITEMS[self.scroll + vi];
+            if !id.is_stepper() && (value.contains(point) || self.row_region(vi).contains(point)) {
                 next = Some((vi, 0));
                 break;
             }
-            if is_stepper && value.contains(point) {
+            if id.is_stepper() && value.contains(point) {
                 if x < value.x + 84 {
                     next = Some((vi, -1));
                 } else if x >= value.x + value.w - 84 {
