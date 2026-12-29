@@ -6,21 +6,29 @@ architecture
     with 64 KB reclaimed from the bootloader.
 
     apps talk to KernelHandle with static enum dispatch on Embassy and
-    esp-rtos, with no dyn Trait and no direct peripheral access.
+    esp-rtos, with no dyn Trait and no direct peripheral access. the
+    idle scheduler blocks on input, worker/task signals, and display or
+    sleep deadlines rather than polling on a fixed tick. SD I/O runs
+    synchronously through embedded-sdmmc with single-cursor reads.
+
     kernel/src/board/caps.rs holds layout bounds, memory budgets, and
     hardware flags. X4 shares one SPI bus between SSD1677 and SD via
-    CriticalSectionDevice. Picco uses separate SPI buses, touch, I2C
-    frontlight, PCF8563 RTC, and 4 MB PSRAM.
+    CriticalSectionDevice, with a 4-way button keyboard for Wi-Fi/NTP
+    and a persistent RTC clock across sleep. Picco uses separate SPI
+    buses, touch, I2C frontlight, PCF8563 RTC, and 8 MB PSRAM.
 
     on Picco, five B/W and grayscale planes in 240 KB PSRAM diff partial
     updates on the SSD2677, with a single-pass 4-gray full waveform for
-    covers and text and a fast B/W waveform for sleep.
+    covers and text and a fast B/W waveform for sleep. proportional
+    reader text full-justifies wrapped body lines with Bresenham
+    remainder spread and a per-space river cap.
 
     smol-epub parses ZIP/OPF/HTML and decodes JPEG, PNG, and GIF
-    straight from SD, caching chapter tables and scaled covers on card.
-    on lock, fixed-point no_std vector curves draw straight into each
-    strip with zero framebuffer, seeded from the RTC clock and sleep
-    counter across seven generative families.
+    straight from SD, writing 1-bit on X4 and direct 2-bpp 4-gray on
+    Picco for covers, opening previews, and inline images. on lock,
+    fixed-point no_std vector curves draw straight into each strip with
+    zero framebuffer, seeded from the RTC clock and sleep counter across
+    seven generative families.
 
     reading state stays in .rtc_fast.persistent across deep sleep. on
     Picco the AW32001 charger driver disables the 160 s watchdog,
@@ -49,6 +57,16 @@ building and flashing
             target/picco.bin
         espflash write-bin --chip esp32s3 --port /dev/cu.usbmodem1101 \
             0xE0000 target/picco.bin
+
+testing
+    pure kernel and app logic runs natively on host via host-tests/
+    without esp-hal.
+
+        HOST=$(rustc -vV | awk '/^host:/{print $2}')
+        cargo test --manifest-path host-tests/Cargo.toml \
+            --target "$HOST" --features picco
+        cargo test --manifest-path host-tests/Cargo.toml \
+            --target "$HOST" --no-default-features --features x4
 
 notes
     never enable -C force-frame-pointers on Xtensa, LLVM emits unaligned
