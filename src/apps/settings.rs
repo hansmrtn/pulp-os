@@ -454,21 +454,15 @@ impl SettingsApp {
             if !rect.intersects(strip.logical_window()) {
                 continue;
             }
-            if self.focused && i == self.selected {
-                touch_ui::text(
-                    strip,
-                    Region::new(16, rect.y, 16, rect.h),
-                    ">",
-                    font,
-                    Alignment::Center,
-                );
-            }
-            touch_ui::text(
+            let selected = self.focused && i == self.selected;
+            let fg = touch_ui::press_highlight(strip, rect, selected);
+            touch_ui::text_fg(
                 strip,
-                Region::new(36, rect.y, 208, rect.h),
+                Region::new(28, rect.y, 216, rect.h),
                 id.label(),
                 font,
                 Alignment::CenterLeft,
+                fg,
             );
             let stepper = self.value_region(vi);
             self.format_value(id, &mut value);
@@ -483,25 +477,42 @@ impl SettingsApp {
                 touch_ui::loading_box(strip, box_rect, value.as_str(), frame);
             } else if id.is_stepper() {
                 let dec_rect = Region::new(stepper.x, stepper.y + 8, 40, stepper.h - 16);
-                touch_ui::button(strip, dec_rect, "<", font, self.pressed == Some((vi, -1)));
-                touch_ui::text(
+                let dec_pressed = self.pressed == Some((vi, -1));
+                if selected && !dec_pressed {
+                    touch_ui::text_fg(strip, dec_rect, "<", font, Alignment::Center, fg);
+                } else {
+                    touch_ui::button(strip, dec_rect, "<", font, dec_pressed);
+                }
+                touch_ui::text_fg(
                     strip,
                     Region::new(stepper.x + 40, stepper.y, 128, stepper.h),
                     value.as_str(),
                     font,
                     Alignment::Center,
+                    fg,
                 );
                 let inc_rect = Region::new(stepper.x + 168, stepper.y + 8, 40, stepper.h - 16);
-                touch_ui::button(strip, inc_rect, ">", font, self.pressed == Some((vi, 1)));
+                let inc_pressed = self.pressed == Some((vi, 1));
+                if selected && !inc_pressed {
+                    touch_ui::text_fg(strip, inc_rect, ">", font, Alignment::Center, fg);
+                } else {
+                    touch_ui::button(strip, inc_rect, ">", font, inc_pressed);
+                }
             } else {
                 let val_rect = Region::new(stepper.x + 40, stepper.y + 8, 128, stepper.h - 16);
-                touch_ui::button(
-                    strip,
-                    val_rect,
-                    value.as_str(),
-                    font,
-                    self.pressed == Some((vi, 0)),
-                );
+                let val_pressed = self.pressed == Some((vi, 0));
+                if selected && !val_pressed {
+                    touch_ui::text_fg(
+                        strip,
+                        val_rect,
+                        value.as_str(),
+                        font,
+                        Alignment::Center,
+                        fg,
+                    );
+                } else {
+                    touch_ui::button(strip, val_rect, value.as_str(), font, val_pressed);
+                }
             }
         }
     }

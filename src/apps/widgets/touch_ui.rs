@@ -29,7 +29,7 @@ pub fn fill(strip: &mut StripBuffer, rect: Region) {
     }
 }
 
-// Invert a pressed row and return the color its content must use.
+// Invert a pressed or focused row and return the color its content must use.
 pub fn press_highlight(strip: &mut StripBuffer, rect: Region, pressed: bool) -> BinaryColor {
     if pressed {
         fill(strip, rect);

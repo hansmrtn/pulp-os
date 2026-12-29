@@ -37,8 +37,13 @@ architecture
     Settings -> USB Mode exposes the SD card directly as a removable USB
     Mass Storage drive on Picco (ESP32-S3 USB-OTG, restoring Serial/JTAG
     and remounting FAT on eject). on X4 (ESP32-C3 lacks USB-OTG), USB
-    Mode runs a CRC-32 framed transfer over USB-Serial paired with
-    tools/pulp-usb.py.
+    Mode transfers books over USB-Serial via the web app (or
+    tools/pulp-usb.py).
+
+web flasher
+    https://hansmrtn.github.io/pulp-os/
+    pure-Rust WebAssembly WebSerial flasher (X4 merged at 0x0, Picco
+    app-only at 0xE0000 with chip-ID check) and X4 USB book manager.
 
 building and flashing
     XTEink X4

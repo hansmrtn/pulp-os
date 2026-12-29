@@ -478,11 +478,21 @@ mod x4_serial {
         payload: &[u8],
         tx_buf: &mut [u8; MAX_FRAME],
     ) {
-        if let Some(n) = encode_frame(opcode, seq, payload, tx_buf) {
-            for chunk in tx_buf[..n].chunks(64) {
-                let _ = serial.write(chunk);
+        let Some(n) = encode_frame(opcode, seq, payload, tx_buf) else {
+            return;
+        };
+        let deadline = Instant::now() + Duration::from_millis(500);
+        for chunk in tx_buf[..n].chunks(64) {
+            for &b in chunk {
+                while serial.write_byte_nb(b).is_err() {
+                    if Instant::now() >= deadline {
+                        return;
+                    }
+                }
             }
-            let _ = serial.flush_tx();
+            if chunk.len() < 64 {
+                let _ = serial.flush_tx_nb();
+            }
         }
     }
 
@@ -696,10 +706,10 @@ mod x4_serial {
         render_screen(
             screen,
             &[
-                "USB-Serial transfer ready.",
+                "USB transfer ready.",
                 "",
-                "Run on your computer:",
-                "pulp-usb.py ls / push / pull",
+                "Open hansmrtn.github.io/pulp-os",
+                "to add or remove books.",
             ],
             Some("Press Back to exit"),
             true,

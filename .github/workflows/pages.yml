@@ -1,0 +1,99 @@
+name: Build & Deploy Web Flasher
+
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchains & wasm32 target
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable,nightly
+          targets: riscv32imc-unknown-none-elf,wasm32-unknown-unknown
+          components: rust-src
+
+      - name: Install espflash, espup, and wasm-pack
+        uses: taiki-e/install-action@v2
+        with:
+          tool: espflash,espup,wasm-pack
+
+      - name: Install Xtensa toolchain for Picco (ESP32-S3)
+        run: |
+          espup install --targets esp32s3 --std=false
+
+      - name: Build XTEink X4 merged image (ESP32-C3)
+        run: |
+          cargo +nightly build --release --locked
+          mkdir -p dist/firmware
+          espflash save-image --chip esp32c3 --merge --skip-padding \
+            target/riscv32imc-unknown-none-elf/release/pulp-os \
+            dist/firmware/pulp-x4.bin
+
+      - name: Build BOOX Picco app-only image (ESP32-S3, 0xE0000)
+        run: |
+          source ~/export-esp.sh
+          cargo +esp build --config .cargo/picco.toml --release --locked \
+            --no-default-features --features picco \
+            --target xtensa-esp32s3-none-elf
+          espflash save-image --chip esp32s3 --flash-mode dio \
+            --flash-size 16mb --flash-freq 80mhz \
+            --partition-table partitions-picco.csv \
+            --target-app-partition app \
+            target/xtensa-esp32s3-none-elf/release/pulp-os \
+            dist/firmware/pulp-picco.bin
+
+      - name: Build Rust WebAssembly flasher
+        run: |
+          wasm-pack build web-flasher --target web --release --out-dir ../dist/pkg
+          rm -f dist/pkg/.gitignore
+
+      - name: Assemble GitHub Pages site
+        run: |
+          cp web-flasher/static/index.html dist/index.html
+          mkdir -p dist/fonts
+          cp assets/fonts/Bookerly-Regular.ttf \
+             assets/fonts/Bookerly-Italic.ttf \
+             assets/fonts/Bookerly-Bold.ttf dist/fonts/
+          COMMIT=$(git rev-parse --short HEAD)
+          BUILT=$(date -u +%Y-%m-%d)
+          X4_SIZE=$(stat -c%s dist/firmware/pulp-x4.bin)
+          X4_SHA=$(sha256sum dist/firmware/pulp-x4.bin | awk '{print $1}')
+          PICCO_SIZE=$(stat -c%s dist/firmware/pulp-picco.bin)
+          PICCO_SHA=$(sha256sum dist/firmware/pulp-picco.bin | awk '{print $1}')
+          cat > dist/firmware/manifest.json <<EOF
+          {
+            "commit": "${COMMIT}",
+            "built_at": "${BUILT}",
+            "x4": { "file": "pulp-x4.bin", "offset": "0x0", "size": ${X4_SIZE}, "sha256": "${X4_SHA}" },
+            "picco": { "file": "pulp-picco.bin", "offset": "0xE0000", "size": ${PICCO_SIZE}, "sha256": "${PICCO_SHA}" }
+          }
+          EOF
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: dist
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

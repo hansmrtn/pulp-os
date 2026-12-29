@@ -1,0 +1,399 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>pulp-os</title>
+<link rel="icon" href="data:," />
+<style>
+@font-face {
+  font-family: "Bookerly";
+  src: url("fonts/Bookerly-Regular.ttf") format("truetype");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Bookerly";
+  src: url("fonts/Bookerly-Italic.ttf") format("truetype");
+  font-weight: 400;
+  font-style: italic;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Bookerly";
+  src: url("fonts/Bookerly-Bold.ttf") format("truetype");
+  font-weight: 700;
+  font-style: normal;
+  font-display: swap;
+}
+* { box-sizing: border-box; }
+body {
+  font-family: "Bookerly", Georgia, serif;
+  background: #f6f5f0;
+  color: #1a1a1a;
+  max-width: 520px;
+  margin: 48px auto;
+  padding: 0 20px;
+  line-height: 1.6;
+  font-size: 16px;
+}
+h1 {
+  font-size: 1.6em;
+  font-weight: 700;
+  margin: 0 0 24px;
+}
+h2 {
+  font-size: 1.05em;
+  font-weight: 700;
+  margin: 0 0 12px;
+}
+hr {
+  border: 0;
+  border-top: 1px solid #d6d4cc;
+  margin: 28px 0;
+}
+.targets label {
+  display: block;
+  padding: 8px 0;
+  cursor: pointer;
+}
+.targets input {
+  margin-right: 10px;
+  accent-color: #1a1a1a;
+}
+.meta {
+  display: block;
+  margin-left: 24px;
+  font-size: 0.85em;
+  color: #666;
+}
+.note {
+  font-size: 0.85em;
+  color: #666;
+  margin: 10px 0 18px;
+}
+button {
+  font-family: "Bookerly", Georgia, serif;
+  font-size: 0.95em;
+  background: #1a1a1a;
+  color: #f6f5f0;
+  border: 1px solid #1a1a1a;
+  padding: 8px 20px;
+  cursor: pointer;
+}
+button.ghost {
+  background: none;
+  color: #1a1a1a;
+}
+button:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+.row {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+.bar {
+  height: 3px;
+  background: #dfddd5;
+  margin: 16px 0 8px;
+  display: none;
+}
+.bar > div {
+  height: 100%;
+  width: 0;
+  background: #1a1a1a;
+  transition: width 0.1s;
+}
+.status {
+  font-size: 0.9em;
+  min-height: 1.4em;
+}
+.status.err { color: #9a2222; }
+#log {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  line-height: 1.45;
+  background: #efeee8;
+  border: 1px solid #d6d4cc;
+  padding: 10px 12px;
+  max-height: 200px;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  display: none;
+  margin-top: 10px;
+}
+details {
+  margin-top: 14px;
+  font-size: 0.85em;
+  color: #666;
+}
+summary { cursor: pointer; }
+details input[type="file"] {
+  display: block;
+  margin-top: 8px;
+  font-family: inherit;
+}
+table {
+  width: 100%;
+  border-collapse: collapse;
+  margin-top: 14px;
+  font-size: 0.9em;
+}
+td {
+  padding: 6px 0;
+  border-bottom: 1px solid #e2e0d8;
+}
+td.sz {
+  text-align: right;
+  color: #666;
+  white-space: nowrap;
+  padding-right: 12px;
+}
+td.act {
+  text-align: right;
+  width: 28px;
+}
+.del {
+  background: none;
+  color: #666;
+  border: 0;
+  padding: 0 4px;
+  font-size: 1.1em;
+}
+.del:hover { color: #9a2222; }
+#file-pick { display: none; }
+footer {
+  margin-top: 32px;
+  font-size: 0.85em;
+  color: #666;
+}
+footer a {
+  color: #1a1a1a;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+</style>
+</head>
+<body>
+  <h1>pulp-os</h1>
+
+  <section>
+    <h2>flash</h2>
+    <div class="targets">
+      <label>
+        <input type="radio" name="board" value="x4" checked />
+        <strong>XTEink X4</strong>
+        <span class="meta" id="meta-x4">esp32-c3 &middot; 0x0</span>
+      </label>
+      <label>
+        <input type="radio" name="board" value="picco" />
+        <strong>BOOX Picco</strong>
+        <span class="meta" id="meta-picco">esp32-s3 &middot; 0xE0000 (app-only, preserves vendor boot &amp; recovery)</span>
+      </label>
+    </div>
+
+    <p class="note" id="compat"></p>
+
+    <button id="flash">connect &amp; flash</button>
+
+    <div class="bar" id="bar"><div id="fill"></div></div>
+    <div class="status" id="status"></div>
+    <pre id="log"></pre>
+
+    <details>
+      <summary>or flash a local .bin</summary>
+      <input type="file" id="local" accept=".bin" />
+    </details>
+  </section>
+
+  <hr />
+
+  <section>
+    <h2>usb books</h2>
+    <p class="note">Picco mounts directly as a USB drive. On X4, open <em>Settings &rarr; USB Mode</em> and connect below.</p>
+    <div class="row">
+      <button id="usb-connect">connect x4</button>
+      <button id="usb-add" class="ghost" style="display:none">add books</button>
+      <button id="usb-disconnect" class="ghost" style="display:none">disconnect</button>
+    </div>
+    <input type="file" id="file-pick" multiple accept=".epub,.txt" />
+    <div class="bar" id="usb-bar"><div id="usb-fill"></div></div>
+    <div class="status" id="usb-status"></div>
+    <table id="usb-table" style="display:none"><tbody id="usb-list"></tbody></table>
+  </section>
+
+  <hr />
+  <footer>
+    <a href="https://github.com/hansmrtn/pulp-os">source</a>
+    &middot;
+    <a href="https://github.com/hansmrtn/pulp-os/blob/master/README.txt">readme</a>
+    <span id="build-info"></span>
+  </footer>
+
+<script type="module">
+import init, { flash_device, X4UsbSession } from "./pkg/pulp_flasher.js";
+
+const $ = (id) => document.getElementById(id);
+const fmtBytes = (b) => b < 1024 ? b + " B" : b < 1048576 ? (b / 1024).toFixed(0) + " KB" : (b / 1048576).toFixed(1) + " MB";
+
+if (!("serial" in navigator)) {
+  $("compat").textContent = "WebSerial requires Chrome, Edge, Brave, or Arc.";
+  $("flash").disabled = true;
+  $("usb-connect").disabled = true;
+}
+
+let manifest = null;
+try {
+  const r = await fetch("firmware/manifest.json", { cache: "no-store" });
+  if (r.ok) {
+    manifest = await r.json();
+    if (manifest.x4) $("meta-x4").textContent = `esp32-c3 · 0x0 · ${fmtBytes(manifest.x4.size)}`;
+    if (manifest.picco) $("meta-picco").textContent = `esp32-s3 · 0xE0000 (app-only, preserves vendor boot & recovery) · ${fmtBytes(manifest.picco.size)}`;
+    $("build-info").textContent = ` · ${manifest.commit} (${manifest.built_at})`;
+  }
+} catch (_) {}
+
+await init();
+
+$("flash").addEventListener("click", async () => {
+  const board = document.querySelector('input[name="board"]:checked').value;
+  const localFile = $("local").files?.[0] || null;
+  const localBytes = localFile ? new Uint8Array(await localFile.arrayBuffer()) : null;
+  const url = localFile ? null : "firmware/" + (manifest?.[board]?.file || (board === "x4" ? "pulp-x4.bin" : "pulp-picco.bin"));
+
+  $("flash").disabled = true;
+  $("bar").style.display = "block";
+  $("fill").style.width = "0%";
+  $("log").style.display = "block";
+  $("log").textContent = "";
+  $("status").className = "status";
+  $("status").textContent = "starting...";
+
+  const onLog = (line) => {
+    $("log").textContent += line + "\n";
+    $("log").scrollTop = $("log").scrollHeight;
+    $("status").textContent = line;
+  };
+  const onProgress = (pct) => {
+    $("fill").style.width = pct.toFixed(1) + "%";
+    if (pct > 0 && pct < 100) $("status").textContent = `flashing... ${pct.toFixed(0)}%`;
+  };
+
+  try {
+    await flash_device(board, url, localBytes, onLog, onProgress);
+    $("status").textContent = "done.";
+  } catch (e) {
+    const msg = typeof e === "string" ? e : (e?.message || String(e));
+    onLog("error: " + msg);
+    $("status").className = "status err";
+    $("status").textContent = msg;
+  } finally {
+    $("flash").disabled = false;
+  }
+});
+
+let usb = null;
+const setUsbStatus = (msg, err = false) => {
+  $("usb-status").textContent = msg;
+  $("usb-status").className = err ? "status err" : "status";
+};
+
+async function refreshFiles() {
+  if (!usb) return;
+  const files = await usb.list_files();
+  const tbody = $("usb-list");
+  tbody.innerHTML = "";
+  $("usb-table").style.display = files.length ? "table" : "none";
+  if (!files.length) setUsbStatus("connected — no books on card.");
+  for (const f of files) {
+    const tr = document.createElement("tr");
+    const tdName = document.createElement("td");
+    tdName.textContent = f.name;
+    const tdSz = document.createElement("td");
+    tdSz.className = "sz";
+    tdSz.textContent = fmtBytes(f.size);
+    const tdAct = document.createElement("td");
+    tdAct.className = "act";
+    const del = document.createElement("button");
+    del.className = "del";
+    del.textContent = "×";
+    del.title = "Delete " + f.name;
+    del.onclick = async () => {
+      if (!confirm(`Delete ${f.name}?`)) return;
+      try {
+        await usb.delete_file(f.name);
+        setUsbStatus(`deleted ${f.name}`);
+        await refreshFiles();
+      } catch (e) {
+        setUsbStatus(String(e), true);
+      }
+    };
+    tdAct.appendChild(del);
+    tr.append(tdName, tdSz, tdAct);
+    tbody.appendChild(tr);
+  }
+}
+
+$("usb-connect").addEventListener("click", async () => {
+  $("usb-connect").disabled = true;
+  setUsbStatus("connecting...");
+  try {
+    usb = await X4UsbSession.connect();
+    $("usb-connect").style.display = "none";
+    $("usb-add").style.display = "";
+    $("usb-disconnect").style.display = "";
+    setUsbStatus("connected.");
+    await refreshFiles();
+  } catch (e) {
+    setUsbStatus(typeof e === "string" ? e : (e?.message || String(e)), true);
+  } finally {
+    $("usb-connect").disabled = false;
+  }
+});
+
+$("usb-add").addEventListener("click", () => $("file-pick").click());
+
+$("file-pick").addEventListener("change", async (ev) => {
+  const files = Array.from(ev.target.files || []);
+  ev.target.value = "";
+  if (!usb || !files.length) return;
+  $("usb-add").disabled = true;
+  $("usb-bar").style.display = "block";
+  try {
+    for (const file of files) {
+      $("usb-fill").style.width = "0%";
+      setUsbStatus(`copying ${file.name}...`);
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const saved = await usb.upload_file(file.name, bytes, (pct) => {
+        $("usb-fill").style.width = pct.toFixed(1) + "%";
+        setUsbStatus(`copying ${file.name}... ${pct.toFixed(0)}%`);
+      });
+      setUsbStatus(`saved ${saved}`);
+    }
+    await refreshFiles();
+  } catch (e) {
+    setUsbStatus(typeof e === "string" ? e : (e?.message || String(e)), true);
+  } finally {
+    $("usb-bar").style.display = "none";
+    $("usb-add").disabled = false;
+  }
+});
+
+$("usb-disconnect").addEventListener("click", async () => {
+  if (usb) {
+    await usb.disconnect();
+    usb = null;
+  }
+  $("usb-connect").style.display = "";
+  $("usb-add").style.display = "none";
+  $("usb-disconnect").style.display = "none";
+  $("usb-table").style.display = "none";
+  setUsbStatus("disconnected.");
+});
+</script>
+</body>
+</html>
