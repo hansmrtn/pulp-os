@@ -20,12 +20,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Rust toolchains & wasm32 target
+      - name: Install Rust nightly (X4 build-std)
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: stable,nightly
-          targets: riscv32imc-unknown-none-elf,wasm32-unknown-unknown
+          toolchain: nightly
+          targets: riscv32imc-unknown-none-elf
           components: rust-src
+
+      - name: Install Rust stable (wasm32 web-flasher)
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable
+          targets: wasm32-unknown-unknown
 
       - name: Install espflash, espup, and wasm-pack
         uses: taiki-e/install-action@v2
@@ -34,7 +40,7 @@ jobs:
 
       - name: Install Xtensa toolchain for Picco (ESP32-S3)
         run: |
-          espup install --targets esp32s3 --std=false
+          espup install --targets esp32s3 --std=false --export-file ~/export-esp.sh
 
       - name: Build XTEink X4 merged image (ESP32-C3)
         run: |
