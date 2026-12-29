@@ -971,7 +971,7 @@ impl AppManager {
                 return;
             }
 
-            if self.shared.settings.system_settings().inverted {
+            if self.shared.settings.system_settings().inverted && nav.to == AppId::Home {
                 self.launcher.ctx.request_full_redraw();
             } else {
                 self.launcher.ctx.mark_dirty(Self::SCREEN_REGION);

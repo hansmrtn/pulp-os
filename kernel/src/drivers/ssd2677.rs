@@ -395,9 +395,12 @@ where
             return None;
         }
         let changed = self.write_frame(strip, draw, false)?;
-        self.keep_power =
-            use_fast_feedback(w as u32 * h as u32, changed, self.frame.gray_pending());
-        let waveform = if self.keep_power {
+        let fast_ui = use_fast_feedback(w as u32 * h as u32, changed, self.frame.gray_pending());
+        // Keep rails warm for RAILS_IDLE_MS (1.5s) across consecutive partials so
+        // rapid page turns and taps skip ~95 ms of rail power-down/power-up overhead.
+        // Scheduler drops rails automatically on idle timeout and before deep sleep.
+        self.keep_power = true;
+        let waveform = if fast_ui {
             &MODE3_WAVEFORM
         } else {
             &FAST_WAVEFORM

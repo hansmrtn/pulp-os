@@ -101,16 +101,15 @@ fn partial_refresh_is_worthwhile(regions: &super::app::DirtyRegions) -> bool {
     }
 
     // A partial waveform has a fixed cost per region, while a full refresh
-    // has a fixed panel cost. Include both in the estimate and use a hard
-    // area guard for large dirty unions.
+    // has a fixed panel cost. A single full-screen DU partial (~500 ms) is
+    // still ~10x faster than a full GC refresh (~4.8 s), so only promote
+    // when many separate regions would exceed a full refresh.
     let partial_cost = (regions.as_slice().len() as u32)
         .saturating_mul(screen_area)
         .saturating_add(transfer_area);
     let full_cost = screen_area.saturating_mul(4);
+    let _ = union;
     partial_cost < full_cost
-        && union
-            .map(|r| r.area() < screen_area.saturating_mul(2) / 3)
-            .unwrap_or(true)
 }
 
 impl super::Kernel {
@@ -686,7 +685,7 @@ impl super::Kernel {
                     }
                     #[cfg(feature = "x4")]
                     while epd.is_busy() && Instant::now() < deadline {
-                        Timer::after(tick).await;
+                        Timer::after(Duration::from_millis(2)).await;
                     }
                 };
                 match select3(tasks::next_input(), panel, work).await {
@@ -703,7 +702,7 @@ impl super::Kernel {
                     }
                     #[cfg(feature = "x4")]
                     while epd.is_busy() && Instant::now() < deadline {
-                        Timer::after(tick).await;
+                        Timer::after(Duration::from_millis(2)).await;
                     }
                 };
                 match select(tasks::next_input(), panel).await {
