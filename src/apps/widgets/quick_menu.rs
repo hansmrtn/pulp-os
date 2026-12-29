@@ -14,7 +14,10 @@ use super::selectable_row::draw_selection_if_visible;
 const OVERLAY_W: u16 = 400;
 const OVERLAY_X: u16 = (SCREEN_W - OVERLAY_W) / 2;
 const OVERLAY_BOTTOM: u16 = 760;
+#[cfg(feature = "x4")]
 const ITEM_H: u16 = 40;
+#[cfg(feature = "picco")]
+const ITEM_H: u16 = 48;
 const ITEM_GAP: u16 = 4;
 const ITEM_STRIDE: u16 = ITEM_H + ITEM_GAP;
 const PAD_TOP: u16 = 10;
@@ -197,6 +200,23 @@ impl QuickMenu {
         }
     }
 
+    #[cfg(feature = "picco")]
+    pub fn on_touch(&mut self, x: u16, y: u16) -> QuickMenuResult {
+        let point = Region::new(x, y, 1, 1);
+        if !self.overlay_region.contains(point) {
+            self.hide();
+            return QuickMenuResult::Close;
+        }
+        for i in 0..self.count {
+            if Region::new(OVERLAY_X, self.item_y(i), OVERLAY_W, ITEM_H).contains(point) {
+                self.selected = i;
+                self.dirty = true;
+                return self.activate_selected();
+            }
+        }
+        QuickMenuResult::Consumed
+    }
+
     fn adjust_selected(&mut self, delta: i8) {
         let item = &mut self.items[self.selected];
         if let MenuItemKind::AppCycle {
@@ -332,10 +352,13 @@ impl QuickMenu {
             }
         }
 
+        #[cfg(feature = "x4")]
         let help = match &self.items[self.selected].kind {
             MenuItemKind::AppCycle { .. } => "Up/Down: move  Jump: adjust  Sel: cycle  Menu: close",
             _ => "Up/Down: move  Sel: activate  Menu: close",
         };
+        #[cfg(feature = "picco")]
+        let help = "Tap an item to change it; tap outside to close";
 
         let help_region = self.help_region();
         if help_region.intersects(strip.logical_window()) {

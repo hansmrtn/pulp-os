@@ -11,6 +11,7 @@ pub use pulp_kernel::ui::*;
 // app-side font-dependent widgets
 pub use crate::apps::widgets::QuickMenu;
 pub use crate::apps::widgets::bitmap_label::{BitmapDynLabel, BitmapLabel};
+#[cfg(feature = "x4")]
 pub use crate::apps::widgets::button_feedback::{BUTTON_BAR_H, ButtonFeedback};
 pub use crate::apps::widgets::list::ListSelection;
 pub use crate::apps::widgets::quick_menu;

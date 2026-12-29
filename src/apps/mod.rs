@@ -8,6 +8,8 @@ use crate::kernel::KernelHandle;
 use crate::kernel::app::{AppIdType, QuickAction};
 use crate::state::AppServices;
 
+#[cfg(feature = "picco")]
+pub mod covers;
 pub mod files;
 pub mod home;
 pub mod manager;
@@ -54,6 +56,23 @@ pub trait App<Id> {
         ctx: &mut AppContext,
         shared: &mut AppServices,
     ) -> Transition;
+
+    #[cfg(feature = "picco")]
+    fn on_touch(
+        &mut self,
+        _x: u16,
+        _y: u16,
+        _ctx: &mut AppContext,
+        _shared: &mut AppServices,
+    ) -> Transition {
+        Transition::None
+    }
+
+    #[cfg(feature = "picco")]
+    fn on_touch_press(&mut self, _x: u16, _y: u16, _ctx: &mut AppContext) {}
+
+    #[cfg(feature = "picco")]
+    fn clear_touch_press(&mut self, _ctx: &mut AppContext) {}
 
     fn quick_actions(&self) -> &[QuickAction] {
         &[]

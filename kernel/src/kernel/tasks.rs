@@ -1,18 +1,15 @@
 // embassy spawned tasks: input polling, housekeeping, idle sleep
 
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
-use embassy_sync::channel::Channel;
 use embassy_sync::signal::Signal;
-use embassy_time::{Duration, Ticker, Timer};
+use embassy_time::{Duration, Instant, Ticker, Timer};
 
-use crate::drivers::battery;
-use crate::drivers::input::{Event, InputDriver};
+use crate::drivers::battery::{EmptyDetector, Reading};
+use crate::drivers::input::InputDriver;
 
 use super::timing;
 
-pub const INPUT_CHANNEL_CAP: usize = 8;
-pub static INPUT_EVENTS: Channel<CriticalSectionRawMutex, Event, INPUT_CHANNEL_CAP> =
-    Channel::new();
+pub use super::input_events::{INPUT_EVENTS, next_input, try_next_input};
 
 // signal input_task to reset hold timers after a navigation event is consumed
 pub static RESET_HOLD: Signal<CriticalSectionRawMutex, ()> = Signal::new();
@@ -22,15 +19,22 @@ pub fn request_hold_reset() {
     RESET_HOLD.signal(());
 }
 
-pub static BATTERY_MV: Signal<CriticalSectionRawMutex, u16> = Signal::new();
+pub static BATTERY: Signal<CriticalSectionRawMutex, Reading> = Signal::new();
+#[cfg(feature = "picco")]
+pub static PREPARE_INPUT_SLEEP: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+#[cfg(feature = "picco")]
+pub static INPUT_SLEEP_READY: Signal<CriticalSectionRawMutex, bool> = Signal::new();
+#[cfg(feature = "picco")]
+pub static FRONTLIGHT_LEVELS: Signal<
+    CriticalSectionRawMutex,
+    crate::drivers::light_levels::LightLevels,
+> = Signal::new();
 
 #[embassy_executor::task]
 pub async fn input_task(mut input: InputDriver) -> ! {
-    let mut battery_counter: u32 = 0;
     let mut idle_ticks: u32 = 0;
-
-    let raw = input.read_battery_mv();
-    BATTERY_MV.signal(battery::adc_to_battery_mv(raw));
+    let mut next_battery_read = Instant::now();
+    let mut empty = EmptyDetector::default();
 
     loop {
         // adaptive polling: fast rate during active input, slow when idle
@@ -41,25 +45,45 @@ pub async fn input_task(mut input: InputDriver) -> ! {
         };
         Timer::after(Duration::from_millis(tick_ms)).await;
 
+        #[cfg(feature = "picco")]
+        if let Some(levels) = FRONTLIGHT_LEVELS.try_take() {
+            input.set_frontlight(levels);
+        }
+
+        #[cfg(feature = "picco")]
+        if PREPARE_INPUT_SLEEP.try_take().is_some() {
+            INPUT_SLEEP_READY.signal(input.prepare_sleep());
+        }
+
         if RESET_HOLD.try_take().is_some() {
             input.reset_hold_state();
         }
 
         if let Some(ev) = input.poll() {
-            if INPUT_EVENTS.try_send(ev).is_err() {
-                log::warn!("input: channel full, dropping {:?}", ev);
-            }
+            super::input_events::submit_input(ev).await;
             IDLE_RESET.signal(());
             idle_ticks = 0; // reset to fast polling on any event
         } else {
             idle_ticks = idle_ticks.saturating_add(1);
         }
 
-        battery_counter += 1;
-        if battery_counter >= timing::BATTERY_INTERVAL_TICKS {
-            battery_counter = 0;
-            let raw = input.read_battery_mv();
-            BATTERY_MV.signal(battery::adc_to_battery_mv(raw));
+        // Use elapsed time rather than input-loop iterations.  The loop
+        // intentionally changes from 10 ms to 50 ms while idle.
+        if Instant::now() >= next_battery_read {
+            let reading = input.read_battery();
+            BATTERY.signal(reading);
+            let secs = if reading.is_empty() {
+                timing::BATTERY_LOW_INTERVAL_SECS
+            } else {
+                timing::BATTERY_INTERVAL_SECS
+            };
+            next_battery_read = Instant::now() + Duration::from_secs(secs);
+            // Checked here because this task keeps running in every mode,
+            // including Wi-Fi upload.
+            if empty.update(reading) {
+                #[cfg(feature = "picco")]
+                super::input_events::submit_input(crate::drivers::input::Event::BatteryEmpty).await;
+            }
         }
     }
 }
@@ -98,53 +122,27 @@ pub fn set_idle_timeout(minutes: u16) {
     IDLE_TIMEOUT_MINS.signal(minutes);
 }
 
+// The timeout is re-sent with every status tick, so it must not restart the
+// countdown; only activity does.
 #[embassy_executor::task]
 pub async fn idle_timeout_task() -> ! {
-    let mut timeout_mins = IDLE_TIMEOUT_MINS.wait().await;
+    use embassy_futures::select::{Either3, select3};
 
+    let mut timeout_mins = 0;
+    let mut last_activity = Instant::now();
     loop {
-        if timeout_mins == 0 {
-            timeout_mins = IDLE_TIMEOUT_MINS.wait().await;
-            continue;
-        }
-
-        let duration = Duration::from_secs(timeout_mins as u64 * 60);
-
-        let _ = IDLE_RESET.try_take();
-        if let Some(new) = IDLE_TIMEOUT_MINS.try_take() {
-            timeout_mins = new;
-            continue;
-        }
-
-        loop {
-            use embassy_futures::select::{Either3, select3};
-
-            match select3(
-                IDLE_RESET.wait(),
-                IDLE_TIMEOUT_MINS.wait(),
-                Timer::after(duration),
-            )
-            .await
-            {
-                Either3::First(()) => {
-                    continue;
-                }
-                Either3::Second(new_mins) => {
-                    timeout_mins = new_mins;
-                    break;
-                }
-                Either3::Third(()) => {
-                    IDLE_SLEEP_DUE.signal(());
-
-                    use embassy_futures::select::{Either, select};
-                    match select(IDLE_RESET.wait(), IDLE_TIMEOUT_MINS.wait()).await {
-                        Either::First(()) => {}
-                        Either::Second(new_mins) => {
-                            timeout_mins = new_mins;
-                            break;
-                        }
-                    }
-                }
+        let due = async {
+            if timeout_mins == 0 {
+                core::future::pending::<()>().await;
+            }
+            Timer::at(last_activity + Duration::from_secs(timeout_mins as u64 * 60)).await;
+        };
+        match select3(IDLE_RESET.wait(), IDLE_TIMEOUT_MINS.wait(), due).await {
+            Either3::First(()) => last_activity = Instant::now(),
+            Either3::Second(minutes) => timeout_mins = minutes,
+            Either3::Third(()) => {
+                IDLE_SLEEP_DUE.signal(());
+                last_activity = Instant::now();
             }
         }
     }

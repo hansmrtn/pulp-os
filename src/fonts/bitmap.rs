@@ -54,6 +54,14 @@ pub struct BitmapFont {
     pub ext_codepoints: &'static [u32], // sorted extended unicode codepoints
     pub ext_glyphs: &'static [BitmapGlyph], // parallel to ext_codepoints
     pub ext_bitmaps: &'static [u8],     // packed 1-bit data for extended
+    #[cfg(feature = "picco")]
+    pub aa_lo_bitmaps: &'static [u8],
+    #[cfg(feature = "picco")]
+    pub aa_hi_bitmaps: &'static [u8],
+    #[cfg(feature = "picco")]
+    pub ext_aa_lo_bitmaps: &'static [u8],
+    #[cfg(feature = "picco")]
+    pub ext_aa_hi_bitmaps: &'static [u8],
 
     pub line_height: u16, // ascent + descent + leading
     pub ascent: u16,      // baseline to top of tallest glyph
@@ -64,6 +72,10 @@ pub struct BitmapFont {
 pub struct ResolvedGlyph<'a> {
     pub glyph: &'a BitmapGlyph,
     pub bitmaps: &'a [u8],
+    #[cfg(feature = "picco")]
+    pub aa_lo: &'a [u8],
+    #[cfg(feature = "picco")]
+    pub aa_hi: &'a [u8],
 }
 
 impl BitmapFont {
@@ -75,7 +87,7 @@ impl BitmapFont {
         self.resolve(ch).glyph
     }
 
-    // look up a character, return glyph + correct bitmap slice
+    // look up a character, return glyph + correct bitmap slices
     pub fn resolve(&self, ch: char) -> ResolvedGlyph<'_> {
         let code = ch as u32;
 
@@ -84,6 +96,10 @@ impl BitmapFont {
             return ResolvedGlyph {
                 glyph: &self.glyphs[(code - FIRST_CHAR as u32) as usize],
                 bitmaps: self.bitmaps,
+                #[cfg(feature = "picco")]
+                aa_lo: self.aa_lo_bitmaps,
+                #[cfg(feature = "picco")]
+                aa_hi: self.aa_hi_bitmaps,
             };
         }
 
@@ -92,6 +108,10 @@ impl BitmapFont {
             return ResolvedGlyph {
                 glyph: &self.ext_glyphs[idx],
                 bitmaps: self.ext_bitmaps,
+                #[cfg(feature = "picco")]
+                aa_lo: self.ext_aa_lo_bitmaps,
+                #[cfg(feature = "picco")]
+                aa_hi: self.ext_aa_hi_bitmaps,
             };
         }
 
@@ -100,6 +120,10 @@ impl BitmapFont {
         ResolvedGlyph {
             glyph: &self.glyphs[q_idx],
             bitmaps: self.bitmaps,
+            #[cfg(feature = "picco")]
+            aa_lo: self.aa_lo_bitmaps,
+            #[cfg(feature = "picco")]
+            aa_hi: self.aa_hi_bitmaps,
         }
     }
 
@@ -127,7 +151,7 @@ impl BitmapFont {
     }
 
     // draw a character with given foreground colour, return advance
-    #[inline]
+    #[inline(never)]
     pub fn draw_char_fg(
         &self,
         strip: &mut StripBuffer,
@@ -139,6 +163,21 @@ impl BitmapFont {
         let resolved = self.resolve(ch);
         let g = resolved.glyph;
         if g.width > 0 && g.height > 0 {
+            #[cfg(feature = "picco")]
+            if strip.antialias() && fg == BinaryColor::On && !resolved.aa_lo.is_empty() {
+                let w = g.width as usize;
+                strip.blit_aa_2bpp(&crate::drivers::strip::AaBlit {
+                    lo_bitmaps: resolved.aa_lo,
+                    hi_bitmaps: resolved.aa_hi,
+                    offset: g.bitmap_offset as usize,
+                    w,
+                    h: g.height as usize,
+                    stride: w.div_ceil(8),
+                    gx: cx + g.offset_x as i32,
+                    gy: baseline + g.offset_y as i32,
+                });
+                return g.advance;
+            }
             blit_glyph(strip, resolved.bitmaps, g, fg, cx, baseline);
         }
         g.advance
@@ -212,3 +251,56 @@ fn blit_glyph(
 }
 
 // UTF-8 iteration is provided by pulp_kernel::util::Utf8Iter (re-exported above)
+
+#[cfg(all(test, feature = "picco"))]
+mod tests {
+    use super::*;
+    use crate::drivers::ssd1677::Rotation;
+
+    #[test]
+    fn smoothing_changes_rendered_edges_without_moving_text_in_any_style_or_size() {
+        for size in 0..crate::fonts::FONT_SIZE_COUNT as u8 {
+            let set = crate::fonts::FontSet::for_size(size);
+            for style in [
+                crate::fonts::Style::Regular,
+                crate::fonts::Style::Bold,
+                crate::fonts::Style::Italic,
+                crate::fonts::Style::Heading,
+            ] {
+                let font = set.font(style);
+                let mut strip = StripBuffer::new();
+                strip.begin_window(Rotation::Deg0, 0, 0, 800, 40);
+                let normal_end = font.draw_str(
+                    &mut strip,
+                    "Reading: caf\u{00e9}, \u{2014} quietly.",
+                    8,
+                    font.ascent as i32,
+                );
+                let normal = alloc::vec::Vec::from(strip.data());
+                strip.begin_window(Rotation::Deg0, 0, 0, 800, 40);
+                strip.set_antialias(true);
+                let smooth_end = font.draw_str(
+                    &mut strip,
+                    "Reading: caf\u{00e9}, \u{2014} quietly.",
+                    8,
+                    font.ascent as i32,
+                );
+                assert_eq!(normal_end, smooth_end);
+                assert!(strip.has_gray(), "size {size}, style {style:?}");
+                assert!(
+                    strip.gray_hi().iter().any(|&b| b != 0),
+                    "missing light gray edges: size {size}, style {style:?}"
+                );
+                assert!(
+                    strip.gray_lo().iter().any(|&b| b != 0),
+                    "missing dark gray edges: size {size}, style {style:?}"
+                );
+                // Light gray and dark gray masks must be mutually exclusive per pixel.
+                for (&hi, &lo) in strip.gray_hi().iter().zip(strip.gray_lo().iter()) {
+                    assert_eq!(hi & lo, 0, "size {size}, style {style:?}");
+                }
+                assert_ne!(normal, strip.data(), "size {size}, style {style:?}");
+            }
+        }
+    }
+}

@@ -49,10 +49,15 @@ fn linker_be_nice() {
         std::process::exit(0);
     }
 
-    println!(
-        "cargo:rustc-link-arg=--error-handling-script={}",
-        std::env::current_exe().unwrap().display()
-    );
+    if !std::env::var("TARGET")
+        .unwrap_or_default()
+        .starts_with("xtensa-")
+    {
+        println!(
+            "cargo:rustc-link-arg=--error-handling-script={}",
+            std::env::current_exe().unwrap().display()
+        );
+    }
 }
 
 // build-time font rasterisation: scan assets/fonts/ for TTFs, classify
@@ -448,6 +453,27 @@ struct RasterGlyph {
     width: u8,
     height: u8,
     bits: Vec<u8>,
+    #[cfg(feature = "picco")]
+    aa_lo_bits: Vec<u8>,
+    #[cfg(feature = "picco")]
+    aa_hi_bits: Vec<u8>,
+}
+
+// Quantize fontdue 8-bit coverage into 4 native e-ink levels tuned for the
+// SE0400NQW47 glass (measured gray levels: white 0%, light 22%, dark 64%, black 100%).
+// 0 = white, 1 = light gray, 2 = dark gray, 3 = black.
+#[cfg(feature = "picco")]
+#[inline]
+fn quantize_4gray(coverage: u8) -> u8 {
+    if coverage < 40 {
+        0
+    } else if coverage < 112 {
+        1
+    } else if coverage < 184 {
+        2
+    } else {
+        3
+    }
 }
 
 fn rasterize_char(font: &fontdue::Font, ch: char, px: f32) -> RasterGlyph {
@@ -456,18 +482,44 @@ fn rasterize_char(font: &fontdue::Font, ch: char, px: f32) -> RasterGlyph {
     let h = metrics.height;
     let row_bytes = w.div_ceil(8);
 
-    // pack coverage to 1-bit MSB-first
+    // pack coverage to 1-bit MSB-first (+ 2-plane 4-level grayscale on Picco)
     let mut bits = Vec::with_capacity(row_bytes * h);
+    #[cfg(feature = "picco")]
+    let mut aa_lo_bits = Vec::with_capacity(row_bytes * h);
+    #[cfg(feature = "picco")]
+    let mut aa_hi_bits = Vec::with_capacity(row_bytes * h);
     for y in 0..h {
         for bx in 0..row_bytes {
             let mut byte = 0u8;
+            #[cfg(feature = "picco")]
+            let mut lo_byte = 0u8;
+            #[cfg(feature = "picco")]
+            let mut hi_byte = 0u8;
             for bit in 0..8usize {
                 let x = bx * 8 + bit;
-                if x < w && coverage[y * w + x] >= THRESHOLD {
-                    byte |= 1 << (7 - bit);
+                if x < w {
+                    let cov = coverage[y * w + x];
+                    if cov >= THRESHOLD {
+                        byte |= 1 << (7 - bit);
+                    }
+                    #[cfg(feature = "picco")]
+                    {
+                        let level = quantize_4gray(cov);
+                        if level & 1 != 0 {
+                            lo_byte |= 1 << (7 - bit);
+                        }
+                        if level & 2 != 0 {
+                            hi_byte |= 1 << (7 - bit);
+                        }
+                    }
                 }
             }
             bits.push(byte);
+            #[cfg(feature = "picco")]
+            {
+                aa_lo_bits.push(lo_byte);
+                aa_hi_bits.push(hi_byte);
+            }
         }
     }
 
@@ -483,7 +535,20 @@ fn rasterize_char(font: &fontdue::Font, ch: char, px: f32) -> RasterGlyph {
         width: w.min(255) as u8,
         height: h.min(255) as u8,
         bits,
+        #[cfg(feature = "picco")]
+        aa_lo_bits,
+        #[cfg(feature = "picco")]
+        aa_hi_bits,
     }
+}
+
+#[derive(Clone, Copy)]
+enum BitmapPlane {
+    Bw,
+    #[cfg(feature = "picco")]
+    AaLo,
+    #[cfg(feature = "picco")]
+    AaHi,
 }
 
 fn emit_font(
@@ -527,7 +592,25 @@ fn emit_font(
         &format!("{name}_BITMAPS"),
         ascii_bits_total,
         &ascii_glyphs,
+        BitmapPlane::Bw,
     );
+    #[cfg(feature = "picco")]
+    {
+        emit_glyph_bitmaps(
+            out,
+            &format!("{name}_AA_LO_BITMAPS"),
+            ascii_bits_total,
+            &ascii_glyphs,
+            BitmapPlane::AaLo,
+        );
+        emit_glyph_bitmaps(
+            out,
+            &format!("{name}_AA_HI_BITMAPS"),
+            ascii_bits_total,
+            &ascii_glyphs,
+            BitmapPlane::AaHi,
+        );
+    }
 
     // extended unicode glyphs (sorted by codepoint)
     let mut ext_glyphs: Vec<RasterGlyph> = Vec::with_capacity(ext_codepoints.len());
@@ -546,6 +629,10 @@ fn emit_font(
                 width: 0,
                 height: 0,
                 bits: Vec::new(),
+                #[cfg(feature = "picco")]
+                aa_lo_bits: Vec::new(),
+                #[cfg(feature = "picco")]
+                aa_hi_bits: Vec::new(),
             });
         }
     }
@@ -593,7 +680,25 @@ fn emit_font(
         &format!("{name}_EXT_BITMAPS"),
         ext_bits_total,
         &ext_glyphs,
+        BitmapPlane::Bw,
     );
+    #[cfg(feature = "picco")]
+    {
+        emit_glyph_bitmaps(
+            out,
+            &format!("{name}_EXT_AA_LO_BITMAPS"),
+            ext_bits_total,
+            &ext_glyphs,
+            BitmapPlane::AaLo,
+        );
+        emit_glyph_bitmaps(
+            out,
+            &format!("{name}_EXT_AA_HI_BITMAPS"),
+            ext_bits_total,
+            &ext_glyphs,
+            BitmapPlane::AaHi,
+        );
+    }
 
     // BitmapFont struct
 
@@ -603,6 +708,13 @@ fn emit_font(
     writeln!(out, "    ext_codepoints: &{name}_EXT_CP,").unwrap();
     writeln!(out, "    ext_glyphs: &{name}_EXT_GLYPHS,").unwrap();
     writeln!(out, "    ext_bitmaps: &{name}_EXT_BITMAPS,").unwrap();
+    #[cfg(feature = "picco")]
+    {
+        writeln!(out, "    aa_lo_bitmaps: &{name}_AA_LO_BITMAPS,").unwrap();
+        writeln!(out, "    aa_hi_bitmaps: &{name}_AA_HI_BITMAPS,").unwrap();
+        writeln!(out, "    ext_aa_lo_bitmaps: &{name}_EXT_AA_LO_BITMAPS,").unwrap();
+        writeln!(out, "    ext_aa_hi_bitmaps: &{name}_EXT_AA_HI_BITMAPS,").unwrap();
+    }
     writeln!(out, "    line_height: {line_height},").unwrap();
     writeln!(out, "    ascent: {ascent},").unwrap();
     writeln!(out, "}};").unwrap();
@@ -631,9 +743,15 @@ fn emit_glyph_table(
     writeln!(out).unwrap();
 }
 
-fn emit_glyph_bitmaps(out: &mut fs::File, array_name: &str, total: usize, glyphs: &[RasterGlyph]) {
+fn emit_glyph_bitmaps(
+    out: &mut fs::File,
+    array_name: &str,
+    total: usize,
+    glyphs: &[RasterGlyph],
+    plane: BitmapPlane,
+) {
     writeln!(out, "static {array_name}: [u8; {total}] = [").unwrap();
-    emit_bitmap_bytes(out, glyphs);
+    emit_bitmap_bytes(out, glyphs, plane);
     writeln!(out, "];").unwrap();
     writeln!(out).unwrap();
 }
@@ -647,6 +765,10 @@ fn emit_stub(out: &mut fs::File, name: &str) {
          ext_codepoints: &[], \
          ext_glyphs: &[], \
          ext_bitmaps: &[], \
+         #[cfg(feature = \"picco\")] aa_lo_bitmaps: &[], \
+         #[cfg(feature = \"picco\")] aa_hi_bitmaps: &[], \
+         #[cfg(feature = \"picco\")] ext_aa_lo_bitmaps: &[], \
+         #[cfg(feature = \"picco\")] ext_aa_hi_bitmaps: &[], \
          line_height: 13, \
          ascent: 13 \
          }};"
@@ -655,10 +777,17 @@ fn emit_stub(out: &mut fs::File, name: &str) {
     writeln!(out).unwrap();
 }
 
-fn emit_bitmap_bytes(out: &mut fs::File, glyphs: &[RasterGlyph]) {
+fn emit_bitmap_bytes(out: &mut fs::File, glyphs: &[RasterGlyph], plane: BitmapPlane) {
     let mut col = 0;
     for g in glyphs {
-        for &b in &g.bits {
+        let bits = match plane {
+            BitmapPlane::Bw => &g.bits,
+            #[cfg(feature = "picco")]
+            BitmapPlane::AaLo => &g.aa_lo_bits,
+            #[cfg(feature = "picco")]
+            BitmapPlane::AaHi => &g.aa_hi_bits,
+        };
+        for &b in bits {
             if col == 0 {
                 write!(out, "    ").unwrap();
             }

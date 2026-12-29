@@ -18,6 +18,8 @@ use critical_section::Mutex;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::Channel;
 
+use super::resource;
+
 // 1-bit decoded image
 pub struct DecodedImage {
     pub width: u16,
@@ -37,7 +39,7 @@ impl core::fmt::Debug for DecodedImage {
     }
 }
 
-pub type ImageDecodeFn = fn(&[u8], bool, u16, u16) -> Result<DecodedImage, &'static str>;
+pub type ImageDecodeFn = fn(&[u8], u16, u16) -> Result<DecodedImage, &'static str>;
 
 static IMAGE_DECODER: Mutex<Cell<Option<ImageDecodeFn>>> = Mutex::new(Cell::new(None));
 
@@ -98,7 +100,7 @@ pub fn status() -> BgStatus {
 
 #[inline]
 pub fn is_idle() -> bool {
-    !status().is_active()
+    !status().is_active() && WORK_IN.is_empty() && WORK_OUT.is_empty()
 }
 
 fn set_status(s: BgStatus) {
@@ -107,6 +109,9 @@ fn set_status(s: BgStatus) {
 
 static ACTIVE_GEN: Mutex<Cell<u16>> = Mutex::new(Cell::new(0));
 static GEN_COUNTER: Mutex<Cell<u16>> = Mutex::new(Cell::new(0));
+
+const WORKER_PEAK_OVERHEAD: usize = 8 * 1024;
+pub const GIF_DECODE_OVERHEAD: usize = 18 * 1024;
 
 pub fn next_generation() -> u16 {
     critical_section::with(|cs| {
@@ -131,7 +136,6 @@ pub enum WorkTask {
     DecodeImage {
         path_hash: u32,
         data: Vec<u8>,
-        is_jpeg: bool,
         max_w: u16,
         max_h: u16,
     },
@@ -159,8 +163,10 @@ impl WorkResult {
     }
 }
 
-static WORK_IN: Channel<CriticalSectionRawMutex, WorkItem, 2> = Channel::new();
-static WORK_OUT: Channel<CriticalSectionRawMutex, WorkResult, 2> = Channel::new();
+// One item in flight is intentional: the decoded output and the compressed
+// input can coexist briefly while the worker hands the result back.
+static WORK_IN: Channel<CriticalSectionRawMutex, WorkItem, 1> = Channel::new();
+static WORK_OUT: Channel<CriticalSectionRawMutex, WorkResult, 1> = Channel::new();
 
 // true if the input channel has room for at least one more item.
 #[inline]
@@ -168,7 +174,42 @@ pub fn can_submit() -> bool {
     !WORK_IN.is_full()
 }
 
+#[inline]
+pub fn decoded_image_bytes(max_w: u16, max_h: u16) -> usize {
+    ((max_w as usize).saturating_add(7) / 8).saturating_mul(max_h as usize)
+}
+
+// Check the whole worker peak before extracting a ZIP entry.  Extraction
+// allocates the compressed input, then decoding allocates the output while
+// that input is still live.
+#[inline]
+pub fn can_submit_for(data_len: usize, max_w: u16, max_h: u16, scratch: usize) -> bool {
+    can_submit()
+        && resource::heap_allows(
+            data_len
+                .saturating_add(decoded_image_bytes(max_w, max_h))
+                .saturating_add(WORKER_PEAK_OVERHEAD.max(scratch)),
+        )
+}
+
 pub fn submit(generation: u16, task: WorkTask) -> bool {
+    let admitted = match &task {
+        WorkTask::DecodeImage {
+            data, max_w, max_h, ..
+        } => {
+            let scratch = if data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a") {
+                GIF_DECODE_OVERHEAD
+            } else {
+                WORKER_PEAK_OVERHEAD
+            };
+            // The input is already allocated; only future allocations count here.
+            resource::heap_allows(decoded_image_bytes(*max_w, *max_h).saturating_add(scratch))
+        }
+    };
+    if !admitted {
+        log::warn!("[work] image submission denied by heap admission");
+        return false;
+    }
     WORK_IN.try_send(WorkItem { generation, task }).is_ok()
 }
 
@@ -212,7 +253,6 @@ pub async fn worker_task() -> ! {
             WorkTask::DecodeImage {
                 path_hash,
                 data,
-                is_jpeg,
                 max_w,
                 max_h,
             } => {
@@ -221,11 +261,9 @@ pub async fn worker_task() -> ! {
                     generation: g,
                 });
 
-                let fmt = if is_jpeg { "JPEG" } else { "PNG" };
                 log::info!(
-                    "[work] img {:#010X}: decode {} ({} bytes, {}x{}, gen {})",
+                    "[work] img {:#010X}: decode ({} bytes, {}x{}, gen {})",
                     path_hash,
-                    fmt,
                     data.len(),
                     max_w,
                     max_h,
@@ -233,7 +271,7 @@ pub async fn worker_task() -> ! {
                 );
 
                 let decode = get_image_decoder();
-                let result = decode(&data, is_jpeg, max_w, max_h);
+                let result = decode(&data, max_w, max_h);
                 drop(data);
 
                 if g != active_generation() {

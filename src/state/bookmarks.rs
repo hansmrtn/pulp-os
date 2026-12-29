@@ -31,10 +31,29 @@ fn write_u32_le(buf: &mut [u8], off: usize, val: u32) {
 }
 
 pub const BOOKMARK_FILE: &str = "BKMK.BIN";
+const BOOKMARK_FILE_A: &str = "BKMKA.BIN";
+const BOOKMARK_FILE_B: &str = "BKMKB.BIN";
 pub const SLOTS: usize = 16;
 pub const RECORD_LEN: usize = 48;
 pub const FILE_LEN: usize = SLOTS * RECORD_LEN;
 pub const FILENAME_CAP: usize = 32;
+const HEADER_LEN: usize = 16;
+const FILE_MAGIC: [u8; 4] = *b"PBM2";
+const FILE_COMMIT: u32 = 0xC0DE_CAFE;
+const MAX_FILE_LEN: usize = HEADER_LEN + FILE_LEN;
+
+fn checksum(data: &[u8]) -> u32 {
+    let mut hash = 0x811c_9dc5u32;
+    for &byte in data {
+        hash ^= byte as u32;
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    hash
+}
+
+fn generation_is_newer(candidate: u16, current: u16) -> bool {
+    candidate != current && candidate.wrapping_sub(current) < 0x8000
+}
 
 #[derive(Clone, Copy)]
 pub struct BookmarkSlot {
@@ -143,6 +162,8 @@ pub struct BookmarkCache {
     count: usize,
     dirty: bool,
     loaded: bool,
+    active_file: u8,
+    active_generation: u16,
 }
 
 impl Default for BookmarkCache {
@@ -158,6 +179,8 @@ impl BookmarkCache {
             count: 0,
             dirty: false,
             loaded: false,
+            active_file: 0,
+            active_generation: 0,
         }
     }
 
@@ -169,16 +192,70 @@ impl BookmarkCache {
     }
 
     pub fn force_load(&mut self, k: &mut KernelHandle<'_>) {
-        let mut buf = [0u8; FILE_LEN];
-        let slot_count = match k.read_app_data_start(BOOKMARK_FILE, &mut buf) {
-            Ok((_, n)) => (n / RECORD_LEN).min(SLOTS),
-            Err(_) => 0,
+        let mut buf = [0u8; MAX_FILE_LEN];
+        let mut loaded_new = false;
+        let mut best_generation = 0u16;
+        let mut best_file = 0u8;
+        let mut best_count = 0usize;
+
+        for (file_id, name) in [(0u8, BOOKMARK_FILE_A), (1u8, BOOKMARK_FILE_B)] {
+            let (size, n) = match k.read_app_data_start(name, &mut buf) {
+                Ok(value) => value,
+                Err(_) => continue,
+            };
+            let size = size as usize;
+            if size < HEADER_LEN
+                || size > MAX_FILE_LEN
+                || n != size
+                || buf[..4] != FILE_MAGIC
+                || buf[4] != 2
+                || u32::from_le_bytes([buf[12], buf[13], buf[14], buf[15]]) != FILE_COMMIT
+            {
+                continue;
+            }
+
+            let count = buf[5] as usize;
+            if count > SLOTS
+                || size != HEADER_LEN + count * RECORD_LEN
+                || u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]])
+                    != checksum(&buf[HEADER_LEN..size])
+            {
+                continue;
+            }
+
+            let generation = u16::from_le_bytes([buf[6], buf[7]]);
+            if !loaded_new || generation_is_newer(generation, best_generation) {
+                for i in 0..count {
+                    let base = HEADER_LEN + i * RECORD_LEN;
+                    self.slots[i] = BookmarkSlot::decode(&buf[base..base + RECORD_LEN]);
+                }
+                best_count = count;
+                best_generation = generation;
+                best_file = file_id;
+                loaded_new = true;
+            }
+        }
+
+        let slot_count = if loaded_new {
+            self.active_file = best_file;
+            self.active_generation = best_generation;
+            best_count
+        } else {
+            // Compatibility with the pre-transactional single-file format.
+            let mut legacy = [0u8; FILE_LEN];
+            let count = match k.read_app_data_start(BOOKMARK_FILE, &mut legacy) {
+                Ok((_, n)) => (n / RECORD_LEN).min(SLOTS),
+                Err(_) => 0,
+            };
+            for i in 0..count {
+                let base = i * RECORD_LEN;
+                self.slots[i] = BookmarkSlot::decode(&legacy[base..base + RECORD_LEN]);
+            }
+            self.active_file = 0;
+            self.active_generation = 0;
+            count
         };
 
-        for i in 0..slot_count {
-            let base = i * RECORD_LEN;
-            self.slots[i] = BookmarkSlot::decode(&buf[base..base + RECORD_LEN]);
-        }
         for i in slot_count..SLOTS {
             self.slots[i] = BookmarkSlot::EMPTY;
         }
@@ -280,6 +357,9 @@ impl BookmarkCache {
             }
 
             if slot.name_hash == key && slot.matches_name(filename) {
+                if slot.byte_offset == byte_offset && slot.chapter == chapter {
+                    return;
+                }
                 target = Some(i);
                 break;
             }
@@ -349,17 +429,33 @@ impl BookmarkCache {
         }
 
         let file_len = self.count * RECORD_LEN;
-        let mut buf = [0u8; FILE_LEN];
+        let mut buf = [0u8; MAX_FILE_LEN];
 
         for i in 0..self.count {
-            let base = i * RECORD_LEN;
+            let base = HEADER_LEN + i * RECORD_LEN;
             let rec = self.slots[i].encode();
             buf[base..base + RECORD_LEN].copy_from_slice(&rec);
         }
 
-        match k.write_app_data(BOOKMARK_FILE, &buf[..file_len]) {
+        buf[..4].copy_from_slice(&FILE_MAGIC);
+        buf[4] = 2;
+        buf[5] = self.count as u8;
+        let generation = self.active_generation.wrapping_add(1);
+        buf[6..8].copy_from_slice(&generation.to_le_bytes());
+        let payload_checksum = checksum(&buf[HEADER_LEN..HEADER_LEN + file_len]);
+        buf[8..12].copy_from_slice(&payload_checksum.to_le_bytes());
+        buf[12..16].copy_from_slice(&FILE_COMMIT.to_le_bytes());
+
+        let (target, target_id) = if self.active_file == 0 {
+            (BOOKMARK_FILE_B, 1)
+        } else {
+            (BOOKMARK_FILE_A, 0)
+        };
+        match k.write_app_data(target, &buf[..HEADER_LEN + file_len]) {
             Ok(_) => {
                 self.dirty = false;
+                self.active_file = target_id;
+                self.active_generation = generation;
                 log::info!("bookmarks: flushed {} slots to SD", self.count);
             }
             Err(e) => {

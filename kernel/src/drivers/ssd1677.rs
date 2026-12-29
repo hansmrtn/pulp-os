@@ -9,6 +9,7 @@
 // when phase3 is skipped, phase1_bw_inv_red writes RED=!BW so DU
 // drives every pixel to the correct BW target without a full GC
 
+use embassy_time::{Duration, with_timeout};
 use embedded_graphics_core::geometry::{OriginDimensions, Size};
 use embedded_hal::digital::{InputPin, OutputPin};
 use embedded_hal::spi::SpiDevice;
@@ -20,6 +21,7 @@ pub const WIDTH: u16 = 800;
 pub const HEIGHT: u16 = 480;
 
 pub const SPI_FREQ_MHZ: u32 = 20;
+pub const BUSY_TIMEOUT_MS: u64 = 5_000;
 
 const POWER_OFF_TIME_MS: u32 = 200; // analog shutdown timeout
 
@@ -549,6 +551,13 @@ where
         self.send_data(&[0x01]);
         self.init_done = false;
     }
+
+    pub fn recover(&mut self, delay: &mut Delay) {
+        self.power_is_on = false;
+        self.initial_refresh = true;
+        self.reset(delay);
+        self.init_display(delay);
+    }
 }
 
 impl<SPI, DC, RST, BUSY, E> DisplayDriver<SPI, DC, RST, BUSY>
@@ -562,8 +571,13 @@ where
         &mut self.busy
     }
 
-    async fn wait_busy_async(&mut self) {
-        let _ = self.busy.wait_for_low().await;
+    async fn wait_busy_async(&mut self) -> bool {
+        with_timeout(
+            Duration::from_millis(BUSY_TIMEOUT_MS),
+            self.busy.wait_for_low(),
+        )
+        .await
+        .is_ok()
     }
 
     pub async fn partial_refresh_async<F>(
@@ -575,12 +589,12 @@ where
         w: u16,
         h: u16,
         draw: &F,
-    ) where
+    ) -> bool
+    where
         F: Fn(&mut StripBuffer),
     {
         if self.initial_refresh {
-            self.full_refresh_async(strip, delay, draw).await;
-            return;
+            return self.full_refresh_async(strip, delay, draw).await;
         }
         if !self.init_done {
             self.init_display(delay);
@@ -588,7 +602,7 @@ where
 
         let rs = match self.align_partial_region(x, y, w, h) {
             Some(rs) => rs,
-            None => return,
+            None => return true,
         };
 
         self.write_region_strips(
@@ -604,7 +618,10 @@ where
         );
 
         self.partial_start_du(&rs);
-        self.wait_busy_async().await;
+        if !self.wait_busy_async().await {
+            log::error!("epd: partial refresh BUSY timeout");
+            return false;
+        }
 
         self.write_region_strips_dual(
             strip,
@@ -617,7 +634,7 @@ where
             rs.right_mask,
         );
 
-        self.power_off_async().await;
+        self.power_off_async().await
     }
 
     pub async fn full_refresh_async<F>(
@@ -625,26 +642,38 @@ where
         strip: &mut StripBuffer,
         delay: &mut Delay,
         draw: &F,
-    ) where
+    ) -> bool
+    where
         F: Fn(&mut StripBuffer),
     {
         self.write_full_frame(strip, delay, draw);
-        self.update_full_async().await;
-        self.initial_refresh = false;
+        let ok = self.update_full_async().await;
+        if ok {
+            self.initial_refresh = false;
+        }
+        ok
     }
 
-    pub async fn power_off_async(&mut self) {
+    pub async fn power_off_async(&mut self) -> bool {
         if self.power_is_on {
             self.send_power_off_cmd();
-            self.wait_busy_async().await;
+            if !self.wait_busy_async().await {
+                log::error!("epd: power-off BUSY timeout");
+                return false;
+            }
             self.power_is_on = false;
         }
+        true
     }
 
-    async fn update_full_async(&mut self) {
+    async fn update_full_async(&mut self) -> bool {
         self.start_full_update();
-        self.wait_busy_async().await;
+        if !self.wait_busy_async().await {
+            log::error!("epd: full refresh BUSY timeout");
+            return false;
+        }
         self.power_is_on = false;
+        true
     }
 }
 

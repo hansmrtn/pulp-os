@@ -116,14 +116,24 @@
                 padding: 24px 0;
                 text-align: center;
             }
+            .security {
+                color: #855;
+                font-size: 0.8em;
+                margin-bottom: 12px;
+            }
         </style>
     </head>
     <body>
         <h1>pulp manager</h1>
+        <p class="security">
+            Upload mode is enabled from the device's physical menu. Enter the
+            six-digit PIN shown on the device; press BACK on the device when
+            finished.
+        </p>
 
         <div id="drop" onclick="fin.click()">
             <p>Drop files here or tap to browse</p>
-            <p class="hint">.epub &middot; .txt &middot; any file</p>
+            <p class="hint">documents and other files &middot; max 8 MiB each</p>
         </div>
         <input type="file" id="fin" multiple onchange="upload(this.files)" />
         <div id="bar"><div id="fill"></div></div>
@@ -149,7 +159,12 @@
                 st = D.getElementById("status"),
                 empty = D.getElementById("empty"),
                 queue = [],
-                busy = 0;
+                busy = 0,
+                token = window.prompt("Enter the six-digit PIN shown on the device:") || "";
+
+            function auth(x) {
+                x.setRequestHeader("X-Pulp-Token", token);
+            }
 
             function s(msg, cls) {
                 st.textContent = msg;
@@ -168,6 +183,7 @@
                 var x = new XMLHttpRequest();
                 x.timeout = 5000;
                 x.open("GET", "/files");
+                auth(x);
                 x.onload = function () {
                     if (x.status !== 200) {
                         list.innerHTML = "";
@@ -227,6 +243,7 @@
                 var x = new XMLHttpRequest();
                 x.open("POST", "/delete");
                 x.setRequestHeader("Content-Type", "text/plain");
+                auth(x);
                 x.onload = function () {
                     if (x.status === 200) {
                         tr.remove();
@@ -256,6 +273,7 @@
                 fd.append("file", f);
                 var x = new XMLHttpRequest();
                 x.open("POST", "/upload");
+                auth(x);
                 x.upload.onprogress = function (e) {
                     if (e.lengthComputable) {
                         var pct = Math.round((100 * e.loaded) / e.total);

@@ -255,8 +255,16 @@ macro_rules! op_write_mode {
                         .await
                         .map_err(|_| Error::new(ErrorKind::WriteFailed, $label))
                 };
-                let _ = $inner.mgr.close_file(file).await;
-                result
+                let close_result = $inner
+                    .mgr
+                    .close_file(file)
+                    .await
+                    .map_err(|_| Error::new(ErrorKind::WriteFailed, $label));
+                match (result, close_result) {
+                    (Err(e), _) => Err(e),
+                    (Ok(()), Err(e)) => Err(e),
+                    (Ok(()), Ok(())) => Ok(()),
+                }
             }
         }
     };
@@ -358,6 +366,92 @@ pub fn open_file_cursor_in_pulp<'a>(
         Err(_) => return Err(Error::new(ErrorKind::OpenDir, "open_pulp_cursor")),
     };
     open_file_cursor_in_dir(inner, dir, Some(dir), name, "open_pulp_cursor")
+}
+
+// A file kept open while streaming. Unlike FileCursor it borrows the card only
+// for the duration of each call, so it can be held across await points; other
+// files stay usable. Reopening per block would rescan the directory, walk the
+// FAT chain and rewrite the directory entry every time.
+pub struct StreamFile<'a> {
+    sd: &'a SdStorage,
+    file: Option<RawFile>,
+}
+
+impl<'a> StreamFile<'a> {
+    pub fn open_root(sd: &'a SdStorage, name: &str) -> crate::error::Result<Self> {
+        let mut inner = borrow(sd)?;
+        let root = inner.root;
+        let file = poll_once(inner.mgr.open_file_in_dir(root, name, Mode::ReadOnly))
+            .map_err(|_| Error::new(ErrorKind::OpenFile, "stream: open book"))?;
+        drop(inner);
+        Ok(Self {
+            sd,
+            file: Some(file),
+        })
+    }
+
+    pub fn open_pulp_rw(sd: &'a SdStorage, name: &str) -> crate::error::Result<Self> {
+        let file = poll_once(async {
+            let mut guard = borrow(sd)?;
+            let inner = &mut *guard;
+            in_dir!(inner, PULP_DIR, |dir| inner
+                .mgr
+                .open_file_in_dir(dir, name, Mode::ReadWriteCreateOrAppend)
+                .await
+                .map_err(|_| Error::new(
+                    ErrorKind::OpenFile,
+                    "stream: open cache"
+                )))
+        })?;
+        Ok(Self {
+            sd,
+            file: Some(file),
+        })
+    }
+
+    fn at(&self, offset: u32) -> crate::error::Result<(RefMut<'a, SdStorageInner>, RawFile)> {
+        let mut inner = borrow(self.sd)?;
+        let file = self
+            .file
+            .ok_or(Error::new(ErrorKind::OpenFile, "stream: closed"))?;
+        inner
+            .mgr
+            .file_seek_from_start(file, offset)
+            .map_err(|_| Error::new(ErrorKind::SeekFailed, "stream: seek"))?;
+        Ok((inner, file))
+    }
+
+    pub fn read_at(&mut self, offset: u32, buf: &mut [u8]) -> crate::error::Result<usize> {
+        let (mut inner, file) = self.at(offset)?;
+        poll_once(inner.mgr.read(file, buf))
+            .map_err(|_| Error::new(ErrorKind::ReadFailed, "stream: read"))
+    }
+
+    pub fn write_at(&mut self, offset: u32, data: &[u8]) -> crate::error::Result<()> {
+        let (mut inner, file) = self.at(offset)?;
+        poll_once(inner.mgr.write(file, data))
+            .map_err(|_| Error::new(ErrorKind::WriteFailed, "stream: write"))
+    }
+
+    // Writers must close explicitly: this is where the new length is stored.
+    pub fn close(mut self) -> crate::error::Result<()> {
+        self.close_inner()
+    }
+
+    fn close_inner(&mut self) -> crate::error::Result<()> {
+        let Some(file) = self.file.take() else {
+            return Ok(());
+        };
+        let mut inner = borrow(self.sd)?;
+        poll_once(inner.mgr.close_file(file))
+            .map_err(|_| Error::new(ErrorKind::WriteFailed, "stream: close"))
+    }
+}
+
+impl Drop for StreamFile<'_> {
+    fn drop(&mut self) {
+        let _ = self.close_inner();
+    }
 }
 
 // root file operations
@@ -690,6 +784,48 @@ pub fn append_in_pulp_subdir(
     })
 }
 
+pub fn write_at_in_pulp_subdir(
+    sd: &SdStorage,
+    dir: &str,
+    name: &str,
+    offset: u32,
+    data: &[u8],
+) -> crate::error::Result<()> {
+    poll_once(async {
+        let mut guard = borrow(sd)?;
+        let inner = &mut *guard;
+        in_subdir!(inner, PULP_DIR, dir, |sub_h| {
+            match inner
+                .mgr
+                .open_file_in_dir(sub_h, name, Mode::ReadWriteCreateOrAppend)
+                .await
+            {
+                Err(_) => Err(Error::new(ErrorKind::OpenFile, "write_at_subdir")),
+                Ok(file) => {
+                    let result = match inner.mgr.file_seek_from_start(file, offset) {
+                        Ok(()) => inner
+                            .mgr
+                            .write(file, data)
+                            .await
+                            .map_err(|_| Error::new(ErrorKind::WriteFailed, "write_at_subdir")),
+                        Err(_) => Err(Error::new(ErrorKind::SeekFailed, "write_at_subdir")),
+                    };
+                    let close_result = inner
+                        .mgr
+                        .close_file(file)
+                        .await
+                        .map_err(|_| Error::new(ErrorKind::WriteFailed, "write_at_subdir"));
+                    match (result, close_result) {
+                        (Err(e), _) => Err(e),
+                        (Ok(()), Err(e)) => Err(e),
+                        (Ok(()), Ok(())) => Ok(()),
+                    }
+                }
+            }
+        })
+    })
+}
+
 pub fn read_chunk_in_pulp_subdir(
     sd: &SdStorage,
     dir: &str,
@@ -782,8 +918,16 @@ pub fn write_at_in_pulp(
                             .map_err(|_| Error::new(ErrorKind::WriteFailed, "write_at")),
                         Err(_) => Err(Error::new(ErrorKind::SeekFailed, "write_at")),
                     };
-                    let _ = inner.mgr.close_file(file).await;
-                    result
+                    let close_result = inner
+                        .mgr
+                        .close_file(file)
+                        .await
+                        .map_err(|_| Error::new(ErrorKind::WriteFailed, "write_at"));
+                    match (result, close_result) {
+                        (Err(e), _) => Err(e),
+                        (Ok(()), Err(e)) => Err(e),
+                        (Ok(()), Ok(())) => Ok(()),
+                    }
                 }
             }
         })

@@ -2,7 +2,7 @@
 members = [".", "kernel"]
 
 [workspace.dependencies]
-esp-hal  = { version = "1.0.0", features = ["esp32c3", "log-04", "unstable"] }
+esp-hal  = { version = "1.0.0", features = ["log-04", "unstable"] }
 embassy-executor = "0.9"
 embassy-time     = "0.5"
 embassy-futures  = "0.1"
@@ -12,7 +12,7 @@ embedded-hal-async = "1.0.0"
 embedded-hal-bus   = "0.3.0"
 embedded-graphics-core = "0.4.1"
 embedded-graphics      = "0.8.2"
-embedded-sdmmc = { git = "https://github.com/hansmrtn/embedded-sdmmc-rs", branch = "async", features = ["async"] }
+embedded-sdmmc = { git = "https://github.com/hansmrtn/embedded-sdmmc-rs", rev = "0bf12548d1144b0e2b06b290acde3e4bb46cd91b", features = ["async"] }
 smol-epub      = { path = "../smol-epub", features = ["async"] }
 critical-section = "1.2.0"
 static_cell      = "2.1.1"
@@ -34,7 +34,7 @@ name = "pulp-os"
 path = "./src/bin/main.rs"
 
 [dependencies]
-pulp-kernel = { path = "kernel" }
+pulp-kernel = { path = "kernel", default-features = false }
 
 esp-hal.workspace              = true
 embassy-executor.workspace     = true
@@ -47,11 +47,10 @@ log.workspace                  = true
 esp-alloc.workspace            = true
 smol-epub.workspace            = true
 
-esp-rtos = { version = "0.2.0", features = ["embassy", "esp32c3", "esp-radio", "log-04"] }
+esp-rtos = { version = "0.2.0", features = ["embassy", "esp-radio", "log-04"] }
 
 # wifi / networking (used by apps/upload.rs)
 esp-radio = { version = "0.17", default-features = false, features = [
-  "esp32c3",
   "wifi",
   "log-04",
   "esp-alloc",
@@ -59,14 +58,27 @@ esp-radio = { version = "0.17", default-features = false, features = [
 embassy-net       = { version = "0.8", features = ["dhcpv4", "medium-ethernet", "tcp", "udp"] }
 embedded-io-async = "0.7"
 
-esp-bootloader-esp-idf = { version = "0.4.0", features = ["esp32c3", "log-04"] }
+esp-bootloader-esp-idf = { version = "0.4.0", features = ["log-04"] }
 
 esp-backtrace = { version = "0.18.1", features = [
-  "esp32c3",
+  "custom-halt",
   "panic-handler",
   "println",
 ] }
-esp-println = { version = "0.16.1", features = ["esp32c3", "log-04"] }
+esp-println = { version = "0.16.1", features = ["log-04"] }
+
+[features]
+default = ["x4"]
+x4 = [
+  "pulp-kernel/x4", "esp-hal/esp32c3", "esp-rtos/esp32c3",
+  "esp-radio/esp32c3", "esp-bootloader-esp-idf/esp32c3",
+  "esp-backtrace/esp32c3", "esp-println/esp32c3",
+]
+picco = [
+  "pulp-kernel/picco", "esp-hal/esp32s3", "esp-hal/psram", "esp-rtos/esp32s3",
+  "esp-radio/esp32s3", "esp-bootloader-esp-idf/esp32s3",
+  "esp-backtrace/esp32s3", "esp-println/esp32s3",
+]
 
 [build-dependencies]
 fontdue = "0.9"

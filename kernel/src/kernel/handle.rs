@@ -3,7 +3,9 @@
 // every storage method calls a single storage::* function and returns
 // the unified Error result; apps call these directly
 
-use crate::drivers::storage::{self, DirEntry};
+use crate::drivers::battery::Reading;
+use crate::drivers::sdcard::SdStorage;
+use crate::drivers::storage::{self, DirEntry, StreamFile};
 use crate::error::{Error, Result};
 use crate::kernel::wake::uptime_secs;
 
@@ -35,15 +37,42 @@ impl ReadCursor<'_> {
 
 // synchronous API surface for apps
 //
-// borrows the Kernel for the duration of an app lifecycle method;
-// no SPI, no generics, no driver types visible to apps
+// borrows only storage, so background work can keep running while the
+// scheduler watches the display
 pub struct KernelHandle<'k> {
-    pub(crate) kernel: &'k mut super::Kernel,
+    sd: &'k SdStorage,
+    sd_ok: bool,
+    battery: Reading,
+    display_busy: bool,
 }
 
 impl<'k> KernelHandle<'k> {
-    pub(crate) fn new(kernel: &'k mut super::Kernel) -> Self {
-        Self { kernel }
+    pub(crate) fn new(sd: &'k SdStorage, sd_ok: bool, battery: Reading) -> Self {
+        Self {
+            sd,
+            sd_ok,
+            battery,
+            display_busy: false,
+        }
+    }
+
+    pub(crate) fn while_display_busy(mut self) -> Self {
+        self.display_busy = true;
+        self
+    }
+
+    // True while a waveform is running. Work started now is dropped when it
+    // ends, so long uninterruptible jobs should wait.
+    pub fn display_busy(&self) -> bool {
+        self.display_busy
+    }
+
+    pub fn stream_book(&self, name: &str) -> Result<StreamFile<'k>> {
+        StreamFile::open_root(self.sd, name)
+    }
+
+    pub fn stream_cache(&self, name: &str) -> Result<StreamFile<'k>> {
+        StreamFile::open_pulp_rw(self.sd, name)
     }
 
     // smol-epub sync reader bridge
@@ -58,7 +87,7 @@ impl<'k> KernelHandle<'k> {
             &mut dyn FnMut(&str, u32, &mut [u8]) -> core::result::Result<usize, &'static str>,
         ) -> R,
     {
-        let sd = &self.kernel.sd;
+        let sd = self.sd;
         let mut reader = |name: &str, offset: u32, buf: &mut [u8]| {
             storage::read_file_chunk(sd, name, offset, buf)
                 .map_err(|e: Error| -> &'static str { e.into() })
@@ -72,7 +101,7 @@ impl<'k> KernelHandle<'k> {
             &mut dyn FnMut(&str, u32, &mut [u8]) -> core::result::Result<usize, &'static str>,
         ) -> R,
     {
-        let sd = &self.kernel.sd;
+        let sd = self.sd;
         let mut reader = |name: &str, offset: u32, buf: &mut [u8]| {
             storage::read_chunk_in_pulp_subdir(sd, dir, name, offset, buf)
                 .map_err(|e: Error| -> &'static str { e.into() })
@@ -84,7 +113,7 @@ impl<'k> KernelHandle<'k> {
     where
         F: FnOnce(&mut ReadCursor<'_>) -> Result<R>,
     {
-        let cursor = storage::open_root_file_cursor(&self.kernel.sd, name)?;
+        let cursor = storage::open_root_file_cursor(self.sd, name)?;
         let mut cursor = ReadCursor { inner: cursor };
         f(&mut cursor)
     }
@@ -93,7 +122,7 @@ impl<'k> KernelHandle<'k> {
     where
         F: FnOnce(&mut ReadCursor<'_>) -> Result<R>,
     {
-        let cursor = storage::open_file_cursor_in_pulp(&self.kernel.sd, name)?;
+        let cursor = storage::open_file_cursor_in_pulp(self.sd, name)?;
         let mut cursor = ReadCursor { inner: cursor };
         f(&mut cursor)
     }
@@ -105,37 +134,37 @@ impl<'k> KernelHandle<'k> {
 
     #[inline]
     pub fn file_size(&mut self, name: &str) -> Result<u32> {
-        storage::file_size(&self.kernel.sd, name)
+        storage::file_size(self.sd, name)
     }
 
     #[inline]
     pub fn read_chunk(&mut self, name: &str, offset: u32, buf: &mut [u8]) -> Result<usize> {
-        storage::read_file_chunk(&self.kernel.sd, name, offset, buf)
+        storage::read_file_chunk(self.sd, name, offset, buf)
     }
 
     #[inline]
     pub fn read_file_start(&mut self, name: &str, buf: &mut [u8]) -> Result<(u32, usize)> {
-        storage::read_file_start(&self.kernel.sd, name, buf)
+        storage::read_file_start(self.sd, name, buf)
     }
 
     #[inline]
     pub fn read_app_data_start(&mut self, name: &str, buf: &mut [u8]) -> Result<(u32, usize)> {
-        storage::read_file_start_in_dir(&self.kernel.sd, storage::PULP_DIR, name, buf)
+        storage::read_file_start_in_dir(self.sd, storage::PULP_DIR, name, buf)
     }
 
     #[inline]
     pub fn write_app_data(&mut self, name: &str, data: &[u8]) -> Result<()> {
-        storage::write_file_in_dir(&self.kernel.sd, storage::PULP_DIR, name, data)
+        storage::write_file_in_dir(self.sd, storage::PULP_DIR, name, data)
     }
 
     #[inline]
     pub fn append_app_data(&mut self, name: &str, data: &[u8]) -> Result<()> {
-        storage::append_file_in_dir(&self.kernel.sd, storage::PULP_DIR, name, data)
+        storage::append_file_in_dir(self.sd, storage::PULP_DIR, name, data)
     }
 
     #[inline]
     pub fn app_data_size(&mut self, name: &str) -> Result<u32> {
-        storage::file_size_in_pulp(&self.kernel.sd, name)
+        storage::file_size_in_pulp(self.sd, name)
     }
 
     #[inline]
@@ -145,12 +174,12 @@ impl<'k> KernelHandle<'k> {
         offset: u32,
         buf: &mut [u8],
     ) -> Result<usize> {
-        storage::read_chunk_in_pulp(&self.kernel.sd, name, offset, buf)
+        storage::read_chunk_in_pulp(self.sd, name, offset, buf)
     }
 
     #[inline]
     pub fn ensure_app_subdir(&mut self, dir: &str) -> Result<()> {
-        storage::ensure_pulp_subdir(&self.kernel.sd, dir)
+        storage::ensure_pulp_subdir(self.sd, dir)
     }
 
     #[inline]
@@ -161,77 +190,88 @@ impl<'k> KernelHandle<'k> {
         offset: u32,
         buf: &mut [u8],
     ) -> Result<usize> {
-        storage::read_chunk_in_pulp_subdir(&self.kernel.sd, dir, name, offset, buf)
+        storage::read_chunk_in_pulp_subdir(self.sd, dir, name, offset, buf)
     }
 
     #[inline]
     pub fn write_app_subdir(&mut self, dir: &str, name: &str, data: &[u8]) -> Result<()> {
-        storage::write_in_pulp_subdir(&self.kernel.sd, dir, name, data)
+        storage::write_in_pulp_subdir(self.sd, dir, name, data)
     }
 
     #[inline]
     pub fn append_app_subdir(&mut self, dir: &str, name: &str, data: &[u8]) -> Result<()> {
-        storage::append_in_pulp_subdir(&self.kernel.sd, dir, name, data)
+        storage::append_in_pulp_subdir(self.sd, dir, name, data)
+    }
+
+    #[inline]
+    pub fn write_app_subdir_at(
+        &mut self,
+        dir: &str,
+        name: &str,
+        offset: u32,
+        data: &[u8],
+    ) -> Result<()> {
+        storage::write_at_in_pulp_subdir(self.sd, dir, name, offset, data)
     }
 
     #[inline]
     pub fn file_size_app_subdir(&mut self, dir: &str, name: &str) -> Result<u32> {
-        storage::file_size_in_pulp_subdir(&self.kernel.sd, dir, name)
+        storage::file_size_in_pulp_subdir(self.sd, dir, name)
     }
 
     #[inline]
     pub fn delete_app_subdir(&mut self, dir: &str, name: &str) -> Result<()> {
-        storage::delete_in_pulp_subdir(&self.kernel.sd, dir, name)
+        storage::delete_in_pulp_subdir(self.sd, dir, name)
     }
 
     // _PULP/ direct file ops (v3 unified cache files)
 
     #[inline]
     pub fn read_cache_chunk(&mut self, name: &str, offset: u32, buf: &mut [u8]) -> Result<usize> {
-        storage::read_chunk_in_pulp(&self.kernel.sd, name, offset, buf)
+        storage::read_chunk_in_pulp(self.sd, name, offset, buf)
     }
 
     #[inline]
     pub fn write_cache(&mut self, name: &str, data: &[u8]) -> Result<()> {
-        storage::write_in_pulp(&self.kernel.sd, name, data)
+        storage::write_in_pulp(self.sd, name, data)
     }
 
     #[inline]
     pub fn append_cache(&mut self, name: &str, data: &[u8]) -> Result<()> {
-        storage::append_in_pulp(&self.kernel.sd, name, data)
+        storage::append_in_pulp(self.sd, name, data)
     }
 
     #[inline]
     pub fn write_cache_at(&mut self, name: &str, offset: u32, data: &[u8]) -> Result<()> {
-        storage::write_at_in_pulp(&self.kernel.sd, name, offset, data)
+        storage::write_at_in_pulp(self.sd, name, offset, data)
     }
 
     #[inline]
     pub fn delete_cache(&mut self, name: &str) -> Result<()> {
-        storage::delete_in_pulp(&self.kernel.sd, name)
+        storage::delete_in_pulp(self.sd, name)
     }
 
     #[inline]
     pub fn cache_file_size(&mut self, name: &str) -> Result<u32> {
-        storage::file_size_in_pulp(&self.kernel.sd, name)
+        storage::file_size_in_pulp(self.sd, name)
     }
 
     // root directory file deletion
     #[inline]
     pub fn delete_file(&mut self, name: &str) -> Result<()> {
-        storage::delete_file(&self.kernel.sd, name)
+        storage::delete_file(self.sd, name)
     }
 
     #[inline]
     pub fn list_root_files(&mut self, buf: &mut [DirEntry]) -> Result<usize> {
-        storage::list_root_files(&self.kernel.sd, buf)
+        storage::list_root_files(self.sd, buf)
     }
 
     // system info (sync, no I/O)
 
     #[inline]
-    pub fn battery_mv(&self) -> u16 {
-        self.kernel.cached_battery_mv
+    pub fn battery(&self) -> Reading {
+        self.battery
     }
 
     #[inline]
@@ -241,6 +281,6 @@ impl<'k> KernelHandle<'k> {
 
     #[inline]
     pub fn sd_ok(&self) -> bool {
-        self.kernel.sd_ok
+        self.sd_ok
     }
 }

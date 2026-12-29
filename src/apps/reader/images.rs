@@ -1,15 +1,16 @@
 // image decode, cache, and dispatch
 //
 // scan_chapter_for_image is the shared core: reads chapter data in
-// chunks, finds IMG_REF markers, resolves paths, checks cache, and
-// either decodes inline (large images) or dispatches to the worker
-// (small images); both epub_find_and_dispatch_image (background scan)
-// and dispatch_one_image_in_chapter (nearby prefetch) call through it
+// bounded chunks, finds IMG_REF markers, resolves paths, checks cache,
+// and either decodes inline (large images) or dispatches to the worker
+// (small images). background image precache calls through it.
 
 use alloc::vec::Vec;
 use core::ops::ControlFlow;
 
 use crate::kernel::work_queue::DecodedImage;
+use embassy_time::{Duration, Instant};
+use smol_epub::ImageFormat;
 use smol_epub::cache;
 use smol_epub::epub;
 use smol_epub::html_strip::{IMG_REF, MARKER};
@@ -17,11 +18,49 @@ use smol_epub::zip::{self, ZipIndex};
 
 use crate::error::{Error, ErrorKind};
 use crate::kernel::KernelHandle;
+use crate::kernel::resource;
 use crate::kernel::work_queue;
 
 use super::{
     DEFAULT_IMG_H, MAX_IMAGES_PER_PAGE, NO_PREFETCH, PAGE_BUF, PRECACHE_IMG_MAX, ReaderApp,
 };
+
+const IMAGE_CACHE_HEADER_SIZE: usize = 8;
+const IMAGE_SKIP_MARKER_SIZE: usize = 8;
+// Old unsupported-GIF markers must be retried with the new decoder.
+const IMAGE_SKIP_MAGIC: [u8; 4] = *b"SKP2";
+const IMAGE_DECODE_OVERHEAD: usize = 16 * 1024;
+
+fn write_image_skip_marker(
+    k: &mut KernelHandle<'_>,
+    dir: &str,
+    name: &str,
+    source_fingerprint: u32,
+) -> crate::error::Result<()> {
+    let mut marker = [0u8; IMAGE_SKIP_MARKER_SIZE];
+    marker[..IMAGE_SKIP_MAGIC.len()].copy_from_slice(&IMAGE_SKIP_MAGIC);
+    marker[4..].copy_from_slice(&source_fingerprint.to_le_bytes());
+    k.write_app_subdir(dir, name, &marker)
+}
+
+fn is_image_skip_marker(
+    k: &mut KernelHandle<'_>,
+    dir: &str,
+    name: &str,
+    source_fingerprint: u32,
+) -> bool {
+    if k.file_size_app_subdir(dir, name).ok() != Some(IMAGE_SKIP_MARKER_SIZE as u32) {
+        return false;
+    }
+
+    let mut marker = [0u8; IMAGE_SKIP_MARKER_SIZE];
+    if k.read_app_subdir_chunk(dir, name, 0, &mut marker).ok() != Some(IMAGE_SKIP_MARKER_SIZE) {
+        return false;
+    }
+
+    marker[..IMAGE_SKIP_MAGIC.len()] == IMAGE_SKIP_MAGIC
+        && u32::from_le_bytes([marker[4], marker[5], marker[6], marker[7]]) == source_fingerprint
+}
 
 fn from_smol_image(img: smol_epub::DecodedImage) -> DecodedImage {
     DecodedImage {
@@ -36,8 +75,8 @@ fn from_smol_image(img: smol_epub::DecodedImage) -> DecodedImage {
 enum ScanResult {
     // small image dispatched to background worker
     Dispatched { resume_offset: u32 },
-    // large image decoded inline via streaming SD reads
-    DecodedInline { resume_offset: u32 },
+    // scanned a bounded chunk and should continue later
+    ContinueScan { resume_offset: u32 },
     // no uncached images found from the given offset
     NoneFound,
 }
@@ -48,31 +87,106 @@ fn decode_with_oom_retry(
     k: &mut KernelHandle<'_>,
     epub_name: &str,
     entry: &smol_epub::zip::ZipEntry,
-    is_jpeg: bool,
+    format: ImageFormat,
     max_w: u16,
     max_h: u16,
     ch_cache: &mut Vec<u8>,
 ) -> crate::error::Result<DecodedImage> {
-    let result = decode_image_streaming(k, epub_name, entry, is_jpeg, max_w, max_h);
+    let scratch = if format == ImageFormat::Gif {
+        work_queue::GIF_DECODE_OVERHEAD
+            + if entry.method == zip::METHOD_DEFLATE {
+                64 * 1024
+            } else {
+                0
+            }
+    } else {
+        IMAGE_DECODE_OVERHEAD
+    };
+    let peak = work_queue::decoded_image_bytes(max_w, max_h).saturating_add(scratch);
+    if !resource::heap_allows(peak) && !ch_cache.is_empty() {
+        log::info!(
+            "decode: releasing {} KB chapter cache before image admission",
+            ch_cache.len() / 1024,
+        );
+        *ch_cache = Vec::new();
+    }
+    if !resource::heap_admission(peak, "image decode") {
+        return Err(Error::new(
+            ErrorKind::OutOfMemory,
+            "decode_image: heap admission",
+        ));
+    }
+
+    let result = decode_image_streaming(k, epub_name, entry, max_w, max_h);
     match result {
         Ok(img) => Ok(img),
-        Err(e) if !ch_cache.is_empty() => {
+        Err(e) if e.kind() == ErrorKind::OutOfMemory && !ch_cache.is_empty() => {
             log::info!(
                 "decode: failed ({}), releasing {} KB ch_cache and retrying",
                 e,
                 ch_cache.len() / 1024,
             );
             *ch_cache = Vec::new();
-            decode_image_streaming(k, epub_name, entry, is_jpeg, max_w, max_h)
+            if !resource::heap_admission(peak, "image decode retry") {
+                return Err(Error::new(
+                    ErrorKind::OutOfMemory,
+                    "decode_image: retry admission",
+                ));
+            }
+            decode_image_streaming(k, epub_name, entry, max_w, max_h)
         }
         Err(e) => Err(e),
+    }
+}
+
+// The scanner shares the main loop with touch input.
+const SCAN_BUDGET: Duration = Duration::from_millis(20);
+
+// Generous upper bound for one laid-out line including style markers.
+const MAX_LINE_BYTES: usize = 128;
+
+// Laid-out heights of recently seen images. Finding one on the card takes
+// far longer than laying out a page.
+pub(in crate::apps) struct ImageSizes {
+    entries: [(u32, u16); 32],
+    next: u8,
+}
+
+// Heights depend on the book and on the layout they were scaled for.
+pub(super) fn image_key(path_hash: u32, book: u32, text_w: u32, text_h: u16) -> u32 {
+    path_hash ^ book ^ (text_w << 16 | text_h as u32).rotate_left(5)
+}
+
+impl ImageSizes {
+    pub(super) const fn new() -> Self {
+        Self {
+            entries: [(0, 0); 32],
+            next: 0,
+        }
+    }
+
+    fn get(&self, key: u32) -> Option<u16> {
+        self.entries
+            .iter()
+            .find(|&&(k, h)| k == key && h > 0)
+            .map(|&(_, h)| h)
+    }
+
+    pub(super) fn put(&mut self, key: u32, height: u16) {
+        self.entries[self.next as usize] = (key, height);
+        self.next = (self.next + 1) % self.entries.len() as u8;
+    }
+
+    // decoding an image can replace an estimated height with the real one
+    pub(super) fn clear(&mut self) {
+        *self = Self::new();
     }
 }
 
 impl ReaderApp {
     // decode the image on the current page (if any) for display
     pub(super) fn decode_page_images(&mut self, k: &mut KernelHandle<'_>) {
-        self.page_img = None;
+        self.page_images = [const { None }; MAX_IMAGES_PER_PAGE];
         self.fullscreen_img = false;
 
         if !self.is_epub || self.epub.spine.is_empty() {
@@ -80,33 +194,42 @@ impl ReaderApp {
         }
 
         {
-            let mut has_img = false;
+            let mut image_count = 0;
             let mut has_text = false;
             for i in 0..self.pg.line_count {
                 if self.pg.lines[i].is_image() {
                     if self.pg.lines[i].is_image_origin() {
-                        has_img = true;
+                        image_count += 1;
                     }
                 } else if self.pg.lines[i].len > 0 {
                     has_text = true;
                 }
             }
-            self.fullscreen_img = has_img && !has_text;
+            self.fullscreen_img = image_count == 1 && !has_text;
         }
+        let mut image_index = 0;
+        for line in 0..self.pg.line_count {
+            if self.pg.lines[line].is_image_origin() {
+                self.decode_page_image(k, line, image_index);
+                image_index += 1;
+                if image_index == MAX_IMAGES_PER_PAGE {
+                    break;
+                }
+            }
+        }
+    }
 
+    fn decode_page_image(&mut self, k: &mut KernelHandle<'_>, line: usize, image_index: usize) {
         // copy src path to a local buf to avoid borrowing self.buf below
         let mut src_buf = [0u8; 128];
         let mut src_len = 0usize;
-        for i in 0..self.pg.line_count {
-            if self.pg.lines[i].is_image_origin() {
-                let start = self.pg.lines[i].start as usize;
-                let len = self.pg.lines[i].len as usize;
-                if start + len <= self.pg.buf_len {
-                    let n = len.min(src_buf.len());
-                    src_buf[..n].copy_from_slice(&self.pg.buf[start..start + n]);
-                    src_len = n;
-                }
-                break;
+        {
+            let start = self.pg.lines[line].start as usize;
+            let len = self.pg.lines[line].len as usize;
+            if start + len <= self.pg.buf_len {
+                let n = len.min(src_buf.len());
+                src_buf[..n].copy_from_slice(&self.pg.buf[start..start + n]);
+                src_len = n;
             }
         }
 
@@ -144,7 +267,7 @@ impl ReaderApp {
             super::inline_img_max_h(self.text_area_h)
         };
 
-        if let Ok(img) = load_cached_image(k, dir, img_file) {
+        if let Ok(img) = load_cached_image(k, dir, img_file, self.epub.source_fingerprint) {
             // use the cache if the image already fits the budget;
             // if the cached image is too tall (precache used full
             // text_area_h) fall through to re-decode at inline budget
@@ -155,7 +278,7 @@ impl ReaderApp {
                     img.width,
                     img.height
                 );
-                self.page_img = Some(img);
+                self.page_images[image_index] = Some(img);
                 return;
             }
             log::info!(
@@ -166,19 +289,6 @@ impl ReaderApp {
             );
             // drop the oversized image before decoding a smaller one
             drop(img);
-        }
-
-        // background precache will decode this image eventually;
-        // skip the blocking inline decode so the page renders
-        // immediately without it. once the user is in Ready state
-        // defer_image_decode is cleared and a page revisit will
-        // either hit the cache or do the full decode.
-        if self.defer_image_decode {
-            log::info!(
-                "reader: deferring image decode (bg will handle {})",
-                full_path
-            );
-            return;
         }
 
         let zip_idx = match self
@@ -197,11 +307,23 @@ impl ReaderApp {
         let entry = *self.epub.zip.entry(zip_idx);
         let epub_name = self.name_copy();
 
-        let is_jpeg = is_image_ext_jpeg(full_path);
-        let is_png = is_image_ext_png(full_path);
-        if !is_jpeg && !is_png {
+        let Some(format) = ImageFormat::from_path(full_path) else {
             log::warn!("reader: unsupported image format: {}", full_path);
             return;
+        };
+
+        // Small images are handled by the worker after the first page is
+        // visible. Large images must be decoded here so they never remain
+        // blank behind a permanent precache skip marker.
+        if self.defer_image_decode {
+            if entry.uncomp_size <= PRECACHE_IMG_MAX {
+                log::info!(
+                    "reader: deferring image decode (bg will handle {})",
+                    full_path
+                );
+                return;
+            }
+            log::info!("reader: decoding deferred large image {}", full_path);
         }
 
         let img_max_w = self.text_w as u16;
@@ -209,7 +331,7 @@ impl ReaderApp {
             k,
             epub_name.as_str(),
             &entry,
-            is_jpeg,
+            format,
             img_max_w,
             img_budget_h,
             &mut self.epub.ch_cache,
@@ -223,12 +345,14 @@ impl ReaderApp {
                     img.height,
                     img.data.len()
                 );
-                if let Err(e) = save_cached_image(k, dir, img_file, &img) {
+                if let Err(e) =
+                    save_cached_image(k, dir, img_file, &img, self.epub.source_fingerprint)
+                {
                     log::warn!("reader: image cache write failed: {}", e);
                 } else {
                     log::info!("reader: cached image as {}", img_file);
                 }
-                self.page_img = Some(img);
+                self.page_images[image_index] = Some(img);
             }
             Err(e) => {
                 log::warn!("reader: image decode failed: {}", e);
@@ -240,7 +364,17 @@ impl ReaderApp {
     // image's decoded dimensions (from cache or ZIP headers).
     // populates self.img_heights so wrap_proportional can reserve
     // the exact number of lines for each image.
-    pub(super) fn prescan_image_heights(&mut self, k: &mut KernelHandle<'_>, buf_len: usize) {
+    //
+    // Without a kernel handle (bulk indexing) only sizes seen before are used;
+    // process_loaded_page corrects the index if the real ones differ.
+    pub(super) fn prescan_image_heights(
+        &mut self,
+        mut k: Option<&mut KernelHandle<'_>>,
+        buf_len: usize,
+    ) {
+        // the buffer holds several pages; do not touch the card for images
+        // that cannot be on this one
+        let page_end = self.max_lines as usize * MAX_LINE_BYTES;
         self.img_height_count = 0;
 
         if !self.is_epub || self.epub.spine.is_empty() {
@@ -307,20 +441,28 @@ impl ReaderApp {
             let img_name = img_cache_name(path_hash);
             let img_file = img_cache_str(&img_name);
 
-            // try 1: read cached image header (4 bytes, very fast)
-            let out_h = if let Some((_w, h)) = peek_cached_image_size(k, dir, img_file) {
-                // cached image is already at the final decoded size
-                h
-            } else {
-                // try 2: peek source dimensions from the ZIP entry
-                peek_source_dimensions(
-                    k,
-                    epub_name.as_str(),
-                    &self.epub.zip,
-                    full_path,
-                    text_w,
-                    text_area_h,
-                )
+            let key = image_key(path_hash, self.epub.source_fingerprint, text_w, text_area_h);
+            let known = self.image_sizes.get(key);
+            let out_h = match (known, k.as_deref_mut()) {
+                (Some(h), _) => h,
+                (None, Some(k)) if i < page_end => {
+                    // a cached image is already at its final decoded size
+                    let h = peek_cached_image_size(k, dir, img_file, self.epub.source_fingerprint)
+                        .map(|(_, h)| h)
+                        .unwrap_or_else(|| {
+                            peek_source_dimensions(
+                                k,
+                                epub_name.as_str(),
+                                &self.epub.zip,
+                                full_path,
+                                text_w,
+                                text_area_h,
+                            )
+                        });
+                    self.image_sizes.put(key, h);
+                    h
+                }
+                _ => DEFAULT_IMG_H,
             };
 
             // cap to the inline budget; fullscreen images bypass line
@@ -365,21 +507,36 @@ impl ReaderApp {
         let img_file = img_cache_str(&img_name);
         let resume = (chunk_offset + marker_end) as u32;
 
+        // Dividers and ornaments repeat throughout a book; check each once.
+        if self.epub.checked_images.contains(&path_hash) {
+            return ControlFlow::Continue(());
+        }
+
         // already cached or skip-marked
-        if k.file_size_app_subdir(dir, img_file).is_ok() {
-            self.epub.mark_img_cached();
-            return ControlFlow::Continue(());
+        match k.file_size_app_subdir(dir, img_file) {
+            Ok(_) if is_image_skip_marker(k, dir, img_file, self.epub.source_fingerprint) => {
+                self.epub.mark_img_checked(path_hash);
+                return ControlFlow::Continue(());
+            }
+            Ok(_)
+                if peek_cached_image_size(k, dir, img_file, self.epub.source_fingerprint)
+                    .is_some() =>
+            {
+                self.epub.mark_img_checked(path_hash);
+                return ControlFlow::Continue(());
+            }
+            Ok(_) => {
+                let _ = k.delete_app_subdir(dir, img_file);
+            }
+            Err(_) => {}
         }
 
-        let is_jpeg = is_image_ext_jpeg(full_path);
-        let is_png = is_image_ext_png(full_path);
-
-        if !is_jpeg && !is_png {
+        let Some(format) = ImageFormat::from_path(full_path) else {
             log::info!("precache: skip unsupported: {}", full_path);
-            let _ = k.write_app_subdir(dir, img_file, &[]);
-            self.epub.mark_img_cached();
+            let _ = write_image_skip_marker(k, dir, img_file, self.epub.source_fingerprint);
+            self.epub.mark_img_checked(path_hash);
             return ControlFlow::Continue(());
-        }
+        };
 
         let zip_idx = match self
             .epub
@@ -390,65 +547,45 @@ impl ReaderApp {
             Some(idx) => idx,
             None => {
                 log::warn!("precache: {} not in ZIP", full_path);
-                self.epub.mark_img_cached();
+                self.epub.mark_img_checked(path_hash);
                 return ControlFlow::Continue(());
             }
         };
 
         let entry = *self.epub.zip.entry(zip_idx);
 
-        // large images: decode via streaming SD reads on main loop.
-        // if a previous streaming decode failed (OOM), skip all
-        // remaining large images so the device stays responsive
+        // large images are left for on-demand page decode. background
+        // precache should not do long synchronous decodes on the main
+        // loop because that makes the device feel hung.
         if entry.uncomp_size > PRECACHE_IMG_MAX {
-            if self.epub.skip_large_img {
-                let _ = k.write_app_subdir(dir, img_file, &[]);
-                self.epub.mark_img_cached();
-                return ControlFlow::Continue(());
-            }
-
             log::info!(
-                "precache: streaming {} ({} bytes)",
+                "precache: skip large {} ({} bytes)",
                 full_path,
                 entry.uncomp_size,
             );
-            let img_w = self.text_w as u16;
-            let img_h = self.text_area_h;
-            let result = decode_with_oom_retry(
-                k,
-                epub_name,
-                &entry,
-                is_jpeg,
-                img_w,
-                img_h,
-                &mut self.epub.ch_cache,
-            );
-
-            match result {
-                Ok(img) => {
-                    log::info!(
-                        "precache: decoded {}x{} ({}B)",
-                        img.width,
-                        img.height,
-                        img.data.len(),
-                    );
-                    let _ = save_cached_image(k, dir, img_file, &img);
-                }
-                Err(e) => {
-                    log::warn!("precache: streaming failed: {}", e);
-                    let _ = k.write_app_subdir(dir, img_file, &[]);
-                    self.epub.skip_large_img = true;
-                }
-            }
-            self.epub.mark_img_cached();
-            return ControlFlow::Break(ScanResult::DecodedInline {
-                resume_offset: resume,
-            });
+            let _ = write_image_skip_marker(k, dir, img_file, self.epub.source_fingerprint);
+            self.epub.mark_img_checked(path_hash);
+            return ControlFlow::Continue(());
         }
 
         // wait for worker to have capacity before the
         // expensive extraction (deflate + alloc)
-        if !work_queue::is_idle() || !work_queue::can_submit() {
+        if !work_queue::is_idle()
+            || !work_queue::can_submit_for(
+                entry.uncomp_size as usize,
+                self.text_w as u16,
+                self.text_area_h,
+                if format == ImageFormat::Gif {
+                    work_queue::GIF_DECODE_OVERHEAD
+                } else {
+                    0
+                },
+            )
+        {
+            // The current chapter cache is an optional acceleration.  Give
+            // the worker priority over it so a deferred image cannot remain
+            // permanently blocked by a retained 96 KB chapter.
+            self.epub.ch_cache = Vec::new();
             return ControlFlow::Break(ScanResult::Dispatched {
                 resume_offset: (chunk_offset + marker_pos) as u32,
             });
@@ -459,8 +596,8 @@ impl ReaderApp {
             Ok(d) => d,
             Err(e) => {
                 log::warn!("precache: extract failed: {}", e);
-                let _ = k.write_app_subdir(dir, img_file, &[]);
-                self.epub.mark_img_cached();
+                let _ = write_image_skip_marker(k, dir, img_file, self.epub.source_fingerprint);
+                self.epub.mark_img_checked(path_hash);
                 return ControlFlow::Continue(());
             }
         };
@@ -470,12 +607,10 @@ impl ReaderApp {
         let task = work_queue::WorkTask::DecodeImage {
             path_hash,
             data,
-            is_jpeg,
             max_w: self.text_w as u16,
             max_h: self.text_area_h,
         };
         if work_queue::submit(self.epub.work_gen, task) {
-            self.epub.img_found_count = self.epub.img_found_count.saturating_add(1);
             return ControlFlow::Break(ScanResult::Dispatched {
                 resume_offset: resume,
             });
@@ -487,9 +622,9 @@ impl ReaderApp {
         })
     }
 
-    // scan one chapter from start_offset for the first uncached image.
-    // reads chapter data in chunks via self.prefetch, finds IMG_REF
-    // markers, and delegates each to process_image_marker.
+    // scan one bounded chunk of a chapter from start_offset for the
+    // first uncached image. limiting work per call keeps background
+    // caching interruptible and avoids long synchronous stalls.
     fn scan_chapter_for_image(
         &mut self,
         k: &mut KernelHandle<'_>,
@@ -509,6 +644,14 @@ impl ReaderApp {
 
         self.pg.prefetch_page = NO_PREFETCH;
         if self.pg.prefetch.len() < PAGE_BUF {
+            if self
+                .pg
+                .prefetch
+                .try_reserve_exact(PAGE_BUF - self.pg.prefetch.len())
+                .is_err()
+            {
+                return Ok(ScanResult::NoneFound);
+            }
             self.pg.prefetch.resize(PAGE_BUF, 0);
         }
 
@@ -520,108 +663,120 @@ impl ReaderApp {
         let cf_str = cache::cache_filename_str(&cf);
         let ch_base = self.epub.chapter_table[ch].0;
 
-        let mut offset = start_offset;
-        while offset < ch_size {
-            let read_len = PAGE_BUF.min(ch_size - offset);
-            let n = k.read_cache_chunk(
+        let offset = start_offset.min(ch_size);
+        let read_len = PAGE_BUF.min(ch_size - offset);
+        let in_ram = ch == self.epub.chapter as usize && self.epub.ch_cache.len() == ch_size;
+        let n = if in_ram {
+            self.pg.prefetch[..read_len]
+                .copy_from_slice(&self.epub.ch_cache[offset..offset + read_len]);
+            read_len
+        } else {
+            k.read_cache_chunk(
                 cf_str,
                 ch_base + offset as u32,
                 &mut self.pg.prefetch[..read_len],
-            )?;
-            if n == 0 {
-                break;
-            }
-
-            let mut i = 0;
-            while i + 2 < n {
-                if self.pg.prefetch[i] != MARKER || self.pg.prefetch[i + 1] != IMG_REF {
-                    i += 1;
-                    continue;
-                }
-
-                let path_len = self.pg.prefetch[i + 2] as usize;
-                let path_start = i + 3;
-                if path_len == 0 || path_start + path_len > n {
-                    i += 1;
-                    continue;
-                }
-
-                let mut src_buf = [0u8; 128];
-                let src_n = path_len.min(src_buf.len());
-                src_buf[..src_n].copy_from_slice(&self.pg.prefetch[path_start..path_start + src_n]);
-
-                match self.process_image_marker(
-                    k,
-                    ch,
-                    dir,
-                    epub_name.as_str(),
-                    &src_buf[..src_n],
-                    offset,
-                    i,
-                    path_start + path_len,
-                ) {
-                    ControlFlow::Break(result) => return Ok(result),
-                    ControlFlow::Continue(()) => {
-                        i = path_start + path_len;
-                        continue;
-                    }
-                }
-            }
-
-            // advance with overlap so markers at chunk boundaries are not missed
-            if offset + n >= ch_size {
-                break;
-            }
-            offset += n.saturating_sub(128).max(1);
+            )?
+        };
+        if n == 0 {
+            return Ok(ScanResult::NoneFound);
         }
 
-        Ok(ScanResult::NoneFound)
+        let deadline = Instant::now() + SCAN_BUDGET;
+        let mut i = 0;
+        while i + 2 < n {
+            // each new image costs several directory lookups on the card
+            if i > 0 && Instant::now() >= deadline {
+                return Ok(ScanResult::ContinueScan {
+                    resume_offset: (offset + i) as u32,
+                });
+            }
+            if self.pg.prefetch[i] != MARKER || self.pg.prefetch[i + 1] != IMG_REF {
+                i += 1;
+                continue;
+            }
+
+            let path_len = self.pg.prefetch[i + 2] as usize;
+            let path_start = i + 3;
+            if path_len == 0 || path_start + path_len > n {
+                i += 1;
+                continue;
+            }
+
+            let mut src_buf = [0u8; 128];
+            let src_n = path_len.min(src_buf.len());
+            src_buf[..src_n].copy_from_slice(&self.pg.prefetch[path_start..path_start + src_n]);
+
+            match self.process_image_marker(
+                k,
+                ch,
+                dir,
+                epub_name.as_str(),
+                &src_buf[..src_n],
+                offset,
+                i,
+                path_start + path_len,
+            ) {
+                ControlFlow::Break(result) => return Ok(result),
+                ControlFlow::Continue(()) => {
+                    i = path_start + path_len;
+                    continue;
+                }
+            }
+        }
+
+        if offset + n >= ch_size {
+            return Ok(ScanResult::NoneFound);
+        }
+
+        Ok(ScanResult::ContinueScan {
+            resume_offset: (offset + n.saturating_sub(128).max(1)) as u32,
+        })
     }
 
-    // background image scanner: iterates across all chapters starting
-    // from self.epub.img_cache_ch / self.epub.img_cache_offset, wrapping around
-    // to cover chapters before the reading position
+    // background image scanner: advances at most one chunk/chapter per
+    // call so the UI stays responsive while images cache in the background.
     pub(super) fn epub_find_and_dispatch_image(
         &mut self,
         k: &mut KernelHandle<'_>,
     ) -> crate::error::Result<bool> {
         let spine_len = self.epub.spine.len();
 
-        while (self.epub.img_cache_ch as usize) < spine_len {
-            if self.epub.img_scan_wrapped && self.epub.img_cache_ch >= self.epub.chapter {
-                break;
+        if (self.epub.img_cache_ch as usize) >= spine_len {
+            if !self.epub.img_scan_wrapped && self.epub.chapter > 0 {
+                log::info!(
+                    "precache: wrapping image scan to ch0 (started at ch{})",
+                    self.epub.chapter,
+                );
+                self.epub.img_cache_ch = 0;
+                self.epub.img_cache_offset = 0;
+                self.epub.img_scan_wrapped = true;
+                return Ok(true);
             }
 
-            let ch = self.epub.img_cache_ch as usize;
-            let start = self.epub.img_cache_offset as usize;
+            log::info!("precache: all images scanned");
+            return Ok(false);
+        }
 
-            match self.scan_chapter_for_image(k, ch, start)? {
-                ScanResult::Dispatched { resume_offset }
-                | ScanResult::DecodedInline { resume_offset } => {
-                    self.epub.img_cache_offset = resume_offset;
-                    return Ok(true);
-                }
-                ScanResult::NoneFound => {
-                    self.epub.img_cache_ch += 1;
-                    self.epub.img_cache_offset = 0;
-                }
+        if self.epub.img_scan_wrapped && self.epub.img_cache_ch >= self.epub.chapter {
+            log::info!("precache: all images scanned");
+            return Ok(false);
+        }
+
+        let ch = self.epub.img_cache_ch as usize;
+        let start = self.epub.img_cache_offset as usize;
+
+        match self.scan_chapter_for_image(k, ch, start)? {
+            ScanResult::Dispatched { resume_offset }
+            | ScanResult::ContinueScan { resume_offset } => {
+                self.epub.img_cache_offset = resume_offset;
+                Ok(true)
+            }
+            ScanResult::NoneFound => {
+                self.epub.img_cache_ch += 1;
+                self.epub.img_cache_offset = 0;
+                Ok(true)
             }
         }
-
-        // wrap around: if we started mid-book, scan chapters before the start
-        if !self.epub.img_scan_wrapped && self.epub.chapter > 0 {
-            log::info!(
-                "precache: wrapping image scan to ch0 (started at ch{})",
-                self.epub.chapter,
-            );
-            self.epub.img_cache_ch = 0;
-            self.epub.img_cache_offset = 0;
-            self.epub.img_scan_wrapped = true;
-            return Ok(true);
-        }
-
-        log::info!("precache: all images scanned");
-        Ok(false)
     }
 
     // poll worker for a completed image-decode result
@@ -635,10 +790,10 @@ impl ReaderApp {
             None => return Ok(None),
         };
 
-        self.epub.img_cached_count = self.epub.img_cached_count.saturating_add(1);
-
         match result.outcome {
             work_queue::WorkOutcome::ImageReady { path_hash, image } => {
+                #[cfg(feature = "picco")]
+                self.accept_opening_cover(path_hash, &image);
                 let dir = self.epub.cache_dir_str();
                 let img_name = img_cache_name(path_hash);
                 let img_file = img_cache_str(&img_name);
@@ -650,45 +805,29 @@ impl ReaderApp {
                     image.data.len()
                 );
 
-                if let Err(e) = save_cached_image(k, dir, img_file, &image) {
+                self.image_sizes.clear();
+                if let Err(e) =
+                    save_cached_image(k, dir, img_file, &image, self.epub.source_fingerprint)
+                {
                     log::warn!("precache: save failed: {}", e);
+                    Ok(Some(false))
+                } else {
+                    Ok(Some(true))
                 }
-
-                Ok(Some(true))
             }
             work_queue::WorkOutcome::ImageFailed { path_hash, error } => {
+                #[cfg(feature = "picco")]
+                if self.opening.cover_hash == Some(path_hash) {
+                    self.opening.cover_pending = false;
+                }
                 log::warn!("precache: image {:#010X} failed: {}", path_hash, error);
-                Ok(Some(true))
+                let dir = self.epub.cache_dir_str();
+                let img_name = img_cache_name(path_hash);
+                let img_file = img_cache_str(&img_name);
+                let _ = write_image_skip_marker(k, dir, img_file, self.epub.source_fingerprint);
+                Ok(Some(false))
             }
         }
-    }
-
-    // scan one chapter for the first uncached image, dispatch to worker.
-    // returns true if dispatched, false if nothing found or decoded inline.
-    pub(super) fn dispatch_one_image_in_chapter(
-        &mut self,
-        k: &mut KernelHandle<'_>,
-        ch: usize,
-    ) -> bool {
-        matches!(
-            self.scan_chapter_for_image(k, ch, 0),
-            Ok(ScanResult::Dispatched { .. })
-        )
-    }
-
-    // dispatch one uncached image from chapters near the current position
-    pub(super) fn try_dispatch_nearby_image(&mut self, k: &mut KernelHandle<'_>) -> bool {
-        let r = self.epub.chapter as usize;
-        let spine_len = self.epub.spine.len();
-        for &ch in &[r, r + 1, r.saturating_sub(1), r + 2, r.saturating_sub(2)] {
-            if ch < spine_len
-                && self.epub.ch_cached[ch]
-                && self.dispatch_one_image_in_chapter(k, ch)
-            {
-                return true;
-            }
-        }
-        false
     }
 }
 
@@ -710,36 +849,12 @@ pub(super) fn img_cache_str(buf: &[u8; 12]) -> &str {
     core::str::from_utf8(buf).unwrap_or("00000000.BIN")
 }
 
-fn path_ext_eq(path: &str, ext: &[u8]) -> bool {
-    let p = path.as_bytes();
-    let need = ext.len() + 1; // dot + ext
-    p.len() >= need
-        && p[p.len() - need] == b'.'
-        && p[p.len() - ext.len()..].eq_ignore_ascii_case(ext)
-}
-
-fn detect_image_format_magic(magic: &[u8], n: usize) -> (bool, bool) {
-    (
-        n >= 2 && magic[0] == 0xFF && magic[1] == 0xD8,
-        n >= 8 && magic.len() >= 8 && magic[..8] == [137, 80, 78, 71, 13, 10, 26, 10],
-    )
-}
-
-pub(super) fn is_image_ext_jpeg(path: &str) -> bool {
-    path_ext_eq(path, b"jpg") || path_ext_eq(path, b"jpeg")
-}
-
-pub(super) fn is_image_ext_png(path: &str) -> bool {
-    path_ext_eq(path, b"png")
-}
-
 // decode image directly from EPUB ZIP via streaming 4 KB SD reads;
 // large-image path -- worker can't stream from SD, so main loop does it
-pub(super) fn decode_image_streaming(
+pub fn decode_image_streaming(
     k: &mut KernelHandle<'_>,
     epub_name: &str,
     entry: &smol_epub::zip::ZipEntry,
-    is_jpeg: bool,
     max_w: u16,
     max_h: u16,
 ) -> crate::error::Result<DecodedImage> {
@@ -750,8 +865,31 @@ pub(super) fn decode_image_streaming(
     let data_offset = entry.local_offset + skip;
 
     let read_err = |_: Error| -> &'static str { "read failed" };
+    let format = smol_epub::detect_image_format_sd(
+        |off, buf| k.read_chunk(epub_name, off, buf).map_err(read_err),
+        data_offset,
+        entry.comp_size,
+        entry.method == zip::METHOD_DEFLATE,
+    )
+    .map_err(|msg| Error::from(msg).with_source("image signature"))?;
 
-    let result = if is_jpeg && entry.method == zip::METHOD_STORED {
+    let result = if format == ImageFormat::Gif && entry.method == zip::METHOD_STORED {
+        smol_epub::gif::decode_gif_sd(
+            |off, buf| k.read_chunk(epub_name, off, buf).map_err(read_err),
+            data_offset,
+            entry.uncomp_size,
+            max_w,
+            max_h,
+        )
+    } else if format == ImageFormat::Gif {
+        smol_epub::gif::decode_gif_deflate_sd(
+            |off, buf| k.read_chunk(epub_name, off, buf).map_err(read_err),
+            data_offset,
+            entry.comp_size,
+            max_w,
+            max_h,
+        )
+    } else if format == ImageFormat::Jpeg && entry.method == zip::METHOD_STORED {
         smol_epub::jpeg::decode_jpeg_sd(
             |off, buf| k.read_chunk(epub_name, off, buf).map_err(read_err),
             data_offset,
@@ -759,7 +897,7 @@ pub(super) fn decode_image_streaming(
             max_w,
             max_h,
         )
-    } else if is_jpeg {
+    } else if format == ImageFormat::Jpeg {
         smol_epub::jpeg::decode_jpeg_deflate_sd(
             |off, buf| k.read_chunk(epub_name, off, buf).map_err(read_err),
             data_offset,
@@ -794,18 +932,26 @@ pub(super) fn load_cached_image(
     k: &mut KernelHandle<'_>,
     dir: &str,
     name: &str,
+    source_fingerprint: u32,
 ) -> crate::error::Result<DecodedImage> {
     let size = k.file_size_app_subdir(dir, name)?;
-    if size < 5 {
+    if size < (IMAGE_CACHE_HEADER_SIZE + 1) as u32 {
         return Err(Error::new(
             ErrorKind::InvalidData,
             "load_cached_image: too small",
         ));
     }
-    let mut header = [0u8; 4];
+    let mut header = [0u8; IMAGE_CACHE_HEADER_SIZE];
     k.read_app_subdir_chunk(dir, name, 0, &mut header)?;
     let width = u16::from_le_bytes([header[0], header[1]]);
     let height = u16::from_le_bytes([header[2], header[3]]);
+    let fingerprint = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
+    if fingerprint != source_fingerprint {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "load_cached_image: source changed",
+        ));
+    }
     if width == 0 || height == 0 {
         return Err(Error::new(
             ErrorKind::InvalidData,
@@ -814,17 +960,23 @@ pub(super) fn load_cached_image(
     }
     let stride = (width as usize).div_ceil(8);
     let data_len = stride * height as usize;
-    if size as usize != 4 + data_len {
+    if size as usize != IMAGE_CACHE_HEADER_SIZE + data_len {
         return Err(Error::new(
             ErrorKind::InvalidData,
             "load_cached_image: size mismatch",
         ));
     }
     let mut data = Vec::new();
+    if !resource::heap_admission(data_len, "cached image") {
+        return Err(Error::new(
+            ErrorKind::OutOfMemory,
+            "load_cached_image: heap admission",
+        ));
+    }
     data.try_reserve_exact(data_len)
         .map_err(|_| Error::new(ErrorKind::OutOfMemory, "load_cached_image"))?;
     data.resize(data_len, 0);
-    k.read_app_subdir_chunk(dir, name, 4, &mut data)?;
+    k.read_app_subdir_chunk(dir, name, IMAGE_CACHE_HEADER_SIZE as u32, &mut data)?;
     Ok(DecodedImage {
         width,
         height,
@@ -837,16 +989,22 @@ pub(super) fn load_cached_image(
 // extract its decoded dimensions without loading the pixel data.
 // returns None if the file doesn't exist, is too small, or has
 // zero dimensions.
-fn peek_cached_image_size(k: &mut KernelHandle<'_>, dir: &str, name: &str) -> Option<(u16, u16)> {
+fn peek_cached_image_size(
+    k: &mut KernelHandle<'_>,
+    dir: &str,
+    name: &str,
+    source_fingerprint: u32,
+) -> Option<(u16, u16)> {
     let size = k.file_size_app_subdir(dir, name).ok()?;
-    if size < 5 {
+    if size < (IMAGE_CACHE_HEADER_SIZE + 1) as u32 {
         return None;
     }
-    let mut hdr = [0u8; 4];
+    let mut hdr = [0u8; IMAGE_CACHE_HEADER_SIZE];
     k.read_app_subdir_chunk(dir, name, 0, &mut hdr).ok()?;
     let w = u16::from_le_bytes([hdr[0], hdr[1]]);
     let h = u16::from_le_bytes([hdr[2], hdr[3]]);
-    if w == 0 || h == 0 {
+    let fingerprint = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+    if w == 0 || h == 0 || fingerprint != source_fingerprint {
         return None;
     }
     Some((w, h))
@@ -894,30 +1052,28 @@ fn peek_source_dimensions(
         }
     };
 
-    let is_jpeg = is_image_ext_jpeg(full_path);
-    let is_png = is_image_ext_png(full_path);
-
-    // fall back to magic-byte detection if extension is ambiguous
-    let (is_jpeg, is_png) = if is_jpeg || is_png {
-        (is_jpeg, is_png)
-    } else {
-        let mut magic = [0u8; 8];
-        let n = k
-            .read_chunk(epub_name, data_offset, &mut magic)
-            .unwrap_or(0);
-        detect_image_format_magic(&magic, n)
-    };
+    let mut magic = [0u8; 8];
+    let n = k
+        .read_chunk(epub_name, data_offset, &mut magic)
+        .unwrap_or(0);
+    let format =
+        ImageFormat::from_signature(&magic[..n]).or_else(|| ImageFormat::from_path(full_path));
 
     let read_err = |_: crate::error::Error| -> &'static str { "read failed" };
 
-    let dims = if is_png {
+    let dims = if format == Some(ImageFormat::Gif) {
+        let mut header = [0; 10];
+        k.read_chunk(epub_name, data_offset, &mut header)
+            .map_err(read_err)
+            .and_then(|n| smol_epub::gif::peek_gif_dimensions(&header[..n]))
+    } else if format == Some(ImageFormat::Png) {
         smol_epub::png::peek_png_dimensions_streaming(
             |off, buf| k.read_chunk(epub_name, off, buf).map_err(read_err),
             data_offset,
             entry.uncomp_size,
         )
         .map(|(w, h)| (w as u16, h as u16))
-    } else if is_jpeg {
+    } else if format == Some(ImageFormat::Jpeg) {
         smol_epub::jpeg::peek_jpeg_dimensions_streaming(
             |off, buf| k.read_chunk(epub_name, off, buf).map_err(read_err),
             data_offset,
@@ -947,11 +1103,18 @@ pub(super) fn save_cached_image(
     dir: &str,
     name: &str,
     img: &DecodedImage,
+    source_fingerprint: u32,
 ) -> crate::error::Result<()> {
-    let mut header = [0u8; 4];
+    let mut header = [0u8; IMAGE_CACHE_HEADER_SIZE];
     header[0..2].copy_from_slice(&img.width.to_le_bytes());
     header[2..4].copy_from_slice(&img.height.to_le_bytes());
-    k.write_app_subdir(dir, name, &header)?;
+    header[4..8].copy_from_slice(&source_fingerprint.to_le_bytes());
+    // Keep the fingerprint invalid until all pixels have been written.  A
+    // reset can leave a partial file, but it cannot leave a valid header
+    // pointing at partial pixels.
+    let invalid_header = [0u8; IMAGE_CACHE_HEADER_SIZE];
+    k.write_app_subdir(dir, name, &invalid_header)?;
     k.append_app_subdir(dir, name, &img.data)?;
+    k.write_app_subdir_at(dir, name, 0, &header)?;
     Ok(())
 }

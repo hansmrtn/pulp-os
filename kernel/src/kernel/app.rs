@@ -292,12 +292,14 @@ impl AppContext {
     // should coalesce into a single refresh
     #[inline]
     pub fn mark_dirty_coalesced(&mut self, region: Region) {
-        use super::timing;
+        self.mark_dirty_coalesced_for(region, super::timing::COALESCE_WINDOW_MS);
+    }
+
+    pub fn mark_dirty_coalesced_for(&mut self, region: Region, milliseconds: u64) {
         self.request_partial_redraw(region);
         if !self.immediate && self.coalesce_until.is_none() {
-            self.coalesce_until = Some(
-                Instant::now() + embassy_time::Duration::from_millis(timing::COALESCE_WINDOW_MS),
-            );
+            self.coalesce_until =
+                Some(Instant::now() + embassy_time::Duration::from_millis(milliseconds));
         }
     }
 
@@ -341,9 +343,22 @@ impl AppContext {
     // auto-marks the region dirty so the next render shows it.
     pub fn set_loading(&mut self, region: Region, msg: &str, pct: u8) {
         let n = msg.len().min(LOADING_BUF_SIZE);
-        self.loading_buf[..n].copy_from_slice(&msg.as_bytes()[..n]);
+        let pct = pct.min(100);
+        let msg_bytes = &msg.as_bytes()[..n];
+
+        let unchanged = self.loading_active
+            && self.loading_region == region
+            && self.loading_pct == pct
+            && self.loading_len as usize == n
+            && self.loading_buf[..n] == *msg_bytes;
+
+        if unchanged {
+            return;
+        }
+
+        self.loading_buf[..n].copy_from_slice(msg_bytes);
         self.loading_len = n as u8;
-        self.loading_pct = pct.min(100);
+        self.loading_pct = pct;
         self.loading_region = region;
 
         self.loading_active = true;
@@ -454,6 +469,19 @@ impl<Id: AppIdType> Launcher<Id> {
             Transition::None => return None,
 
             Transition::Push(id) => {
+                #[cfg(feature = "picco")]
+                if let Some(index) = self.stack[..self.depth]
+                    .iter()
+                    .position(|&entry| entry == id)
+                {
+                    self.depth = index + 1;
+                    return (id != old).then_some(NavEvent {
+                        from: old,
+                        to: id,
+                        suspend: false,
+                        resume: true,
+                    });
+                }
                 if self.depth >= MAX_STACK_DEPTH {
                     log::warn!(
                         "nav stack full (depth {}), Push({:?}) degraded to Replace",
@@ -563,12 +591,17 @@ pub trait AppLayer {
         _strip: &mut StripBuffer,
         _delay: &mut Delay,
         _sd: &SdStorage,
-    ) {
+    ) -> Transition<Self::Id> {
+        Transition::Pop
     }
 
     // true when deferred input during EPD refresh should be
     // suppressed (e.g. quick menu overlay is open)
     fn suppress_deferred_input(&self) -> bool {
+        false
+    }
+
+    fn take_sleep_request(&mut self) -> bool {
         false
     }
 }

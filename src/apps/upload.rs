@@ -7,7 +7,7 @@ use embassy_futures::select::{Either, select};
 use embassy_net::IpListenEndpoint;
 use embassy_net::tcp::TcpSocket;
 use embassy_net::udp::{PacketMetadata, UdpSocket};
-use embassy_time::{Duration, Timer};
+use embassy_time::{Duration, Timer, with_timeout};
 use embedded_io_async::Write as AsyncWrite;
 use esp_hal::delay::Delay;
 use esp_radio::wifi::{ClientConfig, Config, ModeConfig};
@@ -22,11 +22,21 @@ use crate::fonts;
 use crate::fonts::bitmap::BitmapFont;
 use crate::kernel::tasks;
 use crate::state::settings::WifiConfig;
-use crate::ui::{
-    Alignment, BitmapLabel, ButtonFeedback, CONTENT_TOP, LARGE_MARGIN, Region, stack_fmt,
-};
+#[cfg(feature = "x4")]
+use crate::ui::ButtonFeedback;
+#[cfg(feature = "x4")]
+use crate::ui::LARGE_MARGIN;
+use crate::ui::{Alignment, BitmapLabel, CONTENT_TOP, Region, stack_fmt};
+pub(super) enum UploadExit {
+    Back,
+    #[cfg(feature = "picco")]
+    Home,
+    Sleep,
+}
 
+#[cfg(feature = "x4")]
 const HEADING_X: u16 = LARGE_MARGIN;
+#[cfg(feature = "x4")]
 const HEADING_W: u16 = SCREEN_W - HEADING_X * 2;
 
 const BODY_X: u16 = 24;
@@ -37,11 +47,17 @@ const FOOTER_Y: u16 = SCREEN_H - 60;
 const HTTP_200_HTML: &[u8] =
     b"HTTP/1.0 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n";
 const HTTP_200_JSON: &[u8] =
-    b"HTTP/1.0 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n";
+    b"HTTP/1.0 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n";
 const HTTP_200_TEXT: &[u8] =
     b"HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n";
 const HTTP_500_TEXT: &[u8] =
     b"HTTP/1.0 500 Internal Server Error\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n";
+const HTTP_400_TEXT: &[u8] =
+    b"HTTP/1.0 400 Bad Request\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n";
+const HTTP_413_TEXT: &[u8] =
+    b"HTTP/1.0 413 Content Too Large\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n";
+const HTTP_401_TEXT: &[u8] =
+    b"HTTP/1.0 401 Unauthorized\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n";
 const HTTP_404: &[u8] = b"HTTP/1.0 404 Not Found\r\nConnection: close\r\n\r\nNot Found";
 
 const UPLOAD_PAGE: &[u8] = include_bytes!("../../assets/upload.html");
@@ -59,7 +75,10 @@ const MDNS_RESPONSE_LEN: usize = 38;
 
 const MAX_BOUNDARY_LEN: usize = 120;
 const WORK_BUF_SIZE: usize = 2048;
+const MAX_UPLOAD_BYTES: usize = 8 * 1024 * 1024;
+const MAX_UPLOAD_BODY_BYTES: usize = MAX_UPLOAD_BYTES + 4 * 1024;
 const TEMP_UPLOAD_NAME: &str = "PULPUP.TMP";
+const BACKUP_UPLOAD_NAME: &str = "PULPBAK.TMP";
 
 // TCP buffer sizes
 
@@ -72,6 +91,7 @@ const DIR_LIST_MAX: usize = 64;
 
 // HTTP timing
 const HTTP_TIMEOUT_SECS: u64 = 30;
+const HTTP_SESSION_TIMEOUT_SECS: u64 = 15 * 60;
 const ACCEPT_RETRY_MS: u64 = 200;
 
 const SOCKET_CLOSE_DELAY_MS: u64 = 50;
@@ -93,8 +113,8 @@ async fn show_error_and_exit(
     heading: &'static BitmapFont,
     body: &'static BitmapFont,
     lines: &[&str],
-    bumps: &ButtonFeedback,
-) {
+    #[cfg(feature = "x4")] bumps: &ButtonFeedback,
+) -> UploadExit {
     render_screen(
         epd,
         strip,
@@ -103,28 +123,35 @@ async fn show_error_and_exit(
         body,
         lines,
         Some("Press BACK to exit"),
+        #[cfg(feature = "x4")]
         bumps,
         false,
     )
     .await;
-    drain_until_back().await;
+    drain_until_back().await
 }
 
-pub async fn run_upload_mode(
+pub(super) async fn run_upload_mode(
     wifi: esp_hal::peripherals::WIFI<'static>,
     epd: &mut Epd,
     strip: &mut StripBuffer,
     delay: &mut Delay,
     sd: &SdStorage,
     ui_font_size_idx: u8,
-    bumps: &ButtonFeedback,
+    #[cfg(feature = "x4")] bumps: &ButtonFeedback,
     wifi_cfg: &WifiConfig,
-) {
+) -> UploadExit {
+    #[cfg(feature = "x4")]
     let heading = fonts::heading_font(ui_font_size_idx);
+    #[cfg(feature = "picco")]
+    let heading = fonts::heading_font(ui_font_size_idx.min(2));
+    #[cfg(feature = "x4")]
     let body = fonts::chrome_font();
+    #[cfg(feature = "picco")]
+    let body = fonts::body_font(ui_font_size_idx.clamp(1, 2));
 
     if !wifi_cfg.has_credentials() {
-        show_error_and_exit(
+        return show_error_and_exit(
             epd,
             strip,
             delay,
@@ -135,10 +162,10 @@ pub async fn run_upload_mode(
                 "Set wifi_ssid in",
                 "_PULP/SETTINGS.TXT",
             ],
+            #[cfg(feature = "x4")]
             bumps,
         )
         .await;
-        return;
     }
 
     let ssid = wifi_cfg.ssid();
@@ -150,24 +177,36 @@ pub async fn run_upload_mode(
             let _ = write!(w, "Connecting to '{}'...", ssid);
         });
         let msg = core::str::from_utf8(&msg_buf[..msg_len]).unwrap_or("Connecting...");
-        render_screen(epd, strip, delay, heading, body, &[msg], None, bumps, true).await;
+        render_screen(
+            epd,
+            strip,
+            delay,
+            heading,
+            body,
+            &[msg],
+            None,
+            #[cfg(feature = "x4")]
+            bumps,
+            true,
+        )
+        .await;
     }
 
     let radio = match esp_radio::init() {
         Ok(r) => r,
         Err(e) => {
             info!("upload: radio init failed: {:?}", e);
-            show_error_and_exit(
+            return show_error_and_exit(
                 epd,
                 strip,
                 delay,
                 heading,
                 body,
                 &["Radio init failed!"],
+                #[cfg(feature = "x4")]
                 bumps,
             )
             .await;
-            return;
         }
     };
 
@@ -175,17 +214,17 @@ pub async fn run_upload_mode(
         Ok(pair) => pair,
         Err(e) => {
             info!("upload: wifi::new failed: {:?}", e);
-            show_error_and_exit(
+            return show_error_and_exit(
                 epd,
                 strip,
                 delay,
                 heading,
                 body,
                 &["WiFi init failed!"],
+                #[cfg(feature = "x4")]
                 bumps,
             )
             .await;
-            return;
         }
     };
 
@@ -195,52 +234,61 @@ pub async fn run_upload_mode(
 
     if let Err(e) = wifi_ctrl.set_config(&ModeConfig::Client(client_cfg)) {
         info!("upload: set_config failed: {:?}", e);
-        show_error_and_exit(
+        return show_error_and_exit(
             epd,
             strip,
             delay,
             heading,
             body,
             &["WiFi config error!"],
+            #[cfg(feature = "x4")]
             bumps,
         )
         .await;
-        return;
     }
 
     if let Err(e) = wifi_ctrl.start_async().await {
         info!("upload: start failed: {:?}", e);
-        show_error_and_exit(
+        return show_error_and_exit(
             epd,
             strip,
             delay,
             heading,
             body,
             &["WiFi start failed!"],
+            #[cfg(feature = "x4")]
             bumps,
         )
         .await;
-        return;
     }
 
     info!("upload: wifi started, connecting to '{}'", ssid);
 
-    if let Err(e) = wifi_ctrl.connect_async().await {
+    let connection = match select(wifi_ctrl.connect_async(), drain_until_back()).await {
+        Either::First(result) => result,
+        Either::Second(exit) => {
+            let _ = wifi_ctrl.stop_async().await;
+            return exit;
+        }
+    };
+    if let Err(e) = connection {
         info!("upload: connect failed: {:?}", e);
-        show_error_and_exit(
+        let _ = wifi_ctrl.stop_async().await;
+        return show_error_and_exit(
             epd,
             strip,
             delay,
             heading,
             body,
             &["Connection failed!"],
+            #[cfg(feature = "x4")]
             bumps,
         )
         .await;
-        return;
     }
 
     info!("upload: connected to '{}'", ssid);
+    let upload_pin = esp_hal::rng::Rng::new().random() % 1_000_000;
 
     let net_config = embassy_net::Config::dhcpv4(Default::default());
     let seed = {
@@ -257,14 +305,15 @@ pub async fn run_upload_mode(
     )
     .await
     {
-        Either::Second(Either::First(_)) => true,
-        Either::Second(Either::Second(_)) => false,
+        Either::Second(Either::First(_)) => Ok(()),
+        Either::Second(Either::Second(exit)) => Err(exit),
         _ => unreachable!(),
     };
 
-    if !got_ip {
+    if let Err(exit) = got_ip {
         info!("upload: user exited during DHCP");
-        return;
+        let _ = wifi_ctrl.stop_async().await;
+        return exit;
     }
 
     let ip_octets: [u8; 4] = if let Some(cfg) = stack.config_v4() {
@@ -288,14 +337,21 @@ pub async fn run_upload_mode(
         core::str::from_utf8(&ip_buf[1..ip_len.saturating_sub(1)]).unwrap_or("?")
     );
 
+    let mut pin_buf = [0u8; 24];
+    let pin_len = stack_fmt(&mut pin_buf, |w| {
+        let _ = write!(w, "PIN: {:06}", upload_pin);
+    });
+    let pin_str = core::str::from_utf8(&pin_buf[..pin_len]).unwrap_or("PIN: ------");
+
     render_screen(
         epd,
         strip,
         delay,
         heading,
         body,
-        &["http://pulp.local/", ip_str],
+        &["http://pulp.local/", ip_str, pin_str],
         Some("Press BACK to exit"),
+        #[cfg(feature = "x4")]
         bumps,
         false,
     )
@@ -304,49 +360,57 @@ pub async fn run_upload_mode(
     let mut rx_buf = [0u8; TCP_RX_BUF_SIZE];
     let mut tx_buf = [0u8; TCP_TX_BUF_SIZE];
 
-    loop {
-        let inner_result = match select(
-            runner.run(),
-            select(
+    let session = with_timeout(Duration::from_secs(HTTP_SESSION_TIMEOUT_SECS), async {
+        loop {
+            let inner_result = match select(
+                runner.run(),
                 select(
-                    serve_one_request(stack, &mut rx_buf, &mut tx_buf, sd),
-                    mdns_respond_once(stack, ip_octets),
+                    select(
+                        serve_one_request(stack, &mut rx_buf, &mut tx_buf, sd, upload_pin),
+                        mdns_respond_once(stack, ip_octets),
+                    ),
+                    drain_until_back(),
                 ),
-                drain_until_back(),
-            ),
-        )
-        .await
-        {
-            Either::Second(Either::First(inner)) => inner,
-            Either::Second(Either::Second(_)) => break, // back pressed
-            _ => unreachable!(),
-        };
+            )
+            .await
+            {
+                Either::Second(Either::First(inner)) => inner,
+                Either::Second(Either::Second(exit)) => break exit,
+                _ => unreachable!(),
+            };
 
-        let event = match inner_result {
-            Either::First(ev) => ev,
-            Either::Second(()) => ServerEvent::Nothing,
-        };
+            let event = match inner_result {
+                Either::First(ev) => ev,
+                Either::Second(()) => ServerEvent::Nothing,
+            };
 
-        match event {
-            ServerEvent::Uploaded { name, name_len } => {
-                let fname = core::str::from_utf8(&name[..name_len as usize]).unwrap_or("???");
-                info!("upload: file saved as '{}'", fname);
+            match event {
+                ServerEvent::Uploaded { name, name_len } => {
+                    let fname = core::str::from_utf8(&name[..name_len as usize]).unwrap_or("???");
+                    info!("upload: file saved as '{}'", fname);
+                }
+                ServerEvent::UploadFailed => {
+                    info!("upload: file upload failed");
+                }
+                ServerEvent::Deleted { name, name_len } => {
+                    let fname = core::str::from_utf8(&name[..name_len as usize]).unwrap_or("???");
+                    info!("upload: deleted '{}'", fname);
+                }
+                ServerEvent::DeleteFailed => {
+                    info!("upload: file delete failed");
+                }
+                ServerEvent::Nothing => {}
             }
-            ServerEvent::UploadFailed => {
-                info!("upload: file upload failed");
-            }
-            ServerEvent::Deleted { name, name_len } => {
-                let fname = core::str::from_utf8(&name[..name_len as usize]).unwrap_or("???");
-                info!("upload: deleted '{}'", fname);
-            }
-            ServerEvent::DeleteFailed => {
-                info!("upload: file delete failed");
-            }
-            ServerEvent::Nothing => {}
         }
+    })
+    .await;
+    if session.is_err() {
+        info!("upload: session limit reached");
     }
 
     info!("upload: exiting, tearing down WiFi");
+    let _ = wifi_ctrl.stop_async().await;
+    session.unwrap_or(UploadExit::Back)
 }
 
 async fn send_and_close(socket: &mut TcpSocket<'_>, header: &[u8], body: &[u8]) {
@@ -361,6 +425,7 @@ async fn serve_one_request(
     rx_buf: &mut [u8],
     tx_buf: &mut [u8],
     sd: &SdStorage,
+    upload_pin: u32,
 ) -> ServerEvent {
     let mut socket = TcpSocket::new(stack, rx_buf, tx_buf);
     socket.set_timeout(Some(Duration::from_secs(HTTP_TIMEOUT_SECS)));
@@ -429,14 +494,26 @@ async fn serve_one_request(
     }
 
     if is_get && path == b"/files" {
+        if !request_authorized(headers, upload_pin) {
+            send_and_close(&mut socket, HTTP_401_TEXT, b"PIN required").await;
+            return ServerEvent::Nothing;
+        }
         return handle_get_files(&mut socket, sd).await;
     }
 
     if is_post && path == b"/upload" {
+        if !request_authorized(headers, upload_pin) {
+            send_and_close(&mut socket, HTTP_401_TEXT, b"PIN required").await;
+            return ServerEvent::UploadFailed;
+        }
         return handle_post_upload(&mut socket, sd, headers, initial_body).await;
     }
 
     if is_post && path == b"/delete" {
+        if !request_authorized(headers, upload_pin) {
+            send_and_close(&mut socket, HTTP_401_TEXT, b"PIN required").await;
+            return ServerEvent::DeleteFailed;
+        }
         return handle_post_delete(&mut socket, sd, headers, initial_body).await;
     }
 
@@ -445,17 +522,16 @@ async fn serve_one_request(
 }
 
 async fn handle_get_files(socket: &mut TcpSocket<'_>, sd: &SdStorage) -> ServerEvent {
-    let _ = socket.write_all(HTTP_200_JSON).await;
-
     let mut entries = [storage::DirEntry::EMPTY; DIR_LIST_MAX];
     let count = match storage::list_root_files(sd, &mut entries) {
         Ok(n) => n,
         Err(_) => {
-            send_and_close(socket, HTTP_200_JSON, b"[]").await;
+            send_and_close(socket, HTTP_500_TEXT, b"File listing failed").await;
             return ServerEvent::Nothing;
         }
     };
 
+    let _ = socket.write_all(HTTP_200_JSON).await;
     let _ = socket.write_all(b"[").await;
     let mut json_buf = [0u8; 80];
     for (i, e) in entries.iter().enumerate().take(count) {
@@ -479,15 +555,27 @@ async fn handle_post_upload(
     headers: &[u8],
     initial_body: &[u8],
 ) -> ServerEvent {
+    let content_len = match extract_content_length(headers) {
+        Some(0) | None => {
+            send_and_close(socket, HTTP_400_TEXT, b"Content-Length required").await;
+            return ServerEvent::UploadFailed;
+        }
+        Some(n) if n > MAX_UPLOAD_BODY_BYTES => {
+            send_and_close(socket, HTTP_413_TEXT, b"Upload too large").await;
+            return ServerEvent::UploadFailed;
+        }
+        Some(n) => n,
+    };
+
     let boundary = match find_boundary(headers) {
         Some(b) => b,
         None => {
-            send_and_close(socket, HTTP_500_TEXT, b"Missing multipart boundary").await;
+            send_and_close(socket, HTTP_400_TEXT, b"Missing multipart boundary").await;
             return ServerEvent::UploadFailed;
         }
     };
 
-    match handle_upload(socket, sd, boundary, initial_body).await {
+    match handle_upload(socket, sd, boundary, content_len, initial_body).await {
         Ok((name_buf, name_len)) => {
             send_and_close(socket, HTTP_200_TEXT, b"OK").await;
             ServerEvent::Uploaded {
@@ -509,19 +597,33 @@ async fn handle_post_delete(
     headers: &[u8],
     initial_body: &[u8],
 ) -> ServerEvent {
-    let content_len = extract_content_length(headers).unwrap_or(0);
-    let max_body = content_len.min(13); // 8.3 filename max
+    let content_len = match extract_content_length(headers) {
+        Some(n) if n > 0 && n <= 13 => n, // 8.3 filename max
+        _ => {
+            send_and_close(socket, HTTP_400_TEXT, b"Invalid Content-Length").await;
+            return ServerEvent::DeleteFailed;
+        }
+    };
     let mut body = [0u8; 16];
-    let have = initial_body.len().min(body.len());
+    if initial_body.len() > content_len {
+        send_and_close(socket, HTTP_400_TEXT, b"Request body too large").await;
+        return ServerEvent::DeleteFailed;
+    }
+    let have = initial_body.len();
     body[..have].copy_from_slice(&initial_body[..have]);
     let mut body_len = have;
 
-    while body_len < max_body && body_len < body.len() {
-        match socket.read(&mut body[body_len..]).await {
+    while body_len < content_len {
+        match socket.read(&mut body[body_len..content_len]).await {
             Ok(0) => break,
             Ok(n) => body_len += n,
             Err(_) => break,
         }
+    }
+
+    if body_len != content_len {
+        send_and_close(socket, HTTP_400_TEXT, b"Incomplete request body").await;
+        return ServerEvent::DeleteFailed;
     }
 
     let name = match core::str::from_utf8(&body[..body_len]) {
@@ -532,7 +634,7 @@ async fn handle_post_delete(
         }
     };
 
-    if name.is_empty() || name.len() > 12 {
+    if name.is_empty() || name.len() > 12 || matches!(name, TEMP_UPLOAD_NAME | BACKUP_UPLOAD_NAME) {
         send_and_close(socket, HTTP_500_TEXT, b"Invalid filename").await;
         return ServerEvent::DeleteFailed;
     }
@@ -562,10 +664,14 @@ async fn handle_upload(
     socket: &mut TcpSocket<'_>,
     sd: &SdStorage,
     boundary: &[u8],
+    content_len: usize,
     initial_body: &[u8],
 ) -> Result<([u8; 13], u8), &'static str> {
     if boundary.len() > MAX_BOUNDARY_LEN {
         return Err("boundary too long");
+    }
+    if content_len == 0 || content_len > MAX_UPLOAD_BODY_BYTES || initial_body.len() > content_len {
+        return Err("upload body too large");
     }
 
     let em_len = 4 + boundary.len();
@@ -627,6 +733,13 @@ async fn handle_upload(
     let name_str = core::str::from_utf8(&file_name_buf[..file_name_len as usize])
         .map_err(|_| "filename encoding error")?;
 
+    if matches!(name_str, TEMP_UPLOAD_NAME | BACKUP_UPLOAD_NAME) {
+        return Err("reserved filename");
+    }
+    if storage::file_size(sd, BACKUP_UPLOAD_NAME).is_ok() {
+        return Err("previous upload rollback pending");
+    }
+
     info!("upload: receiving file '{}'", name_str);
 
     let _ = storage::delete_file(sd, TEMP_UPLOAD_NAME);
@@ -635,12 +748,19 @@ async fn handle_upload(
     // holdback last end_marker.len() bytes to detect boundary spanning two reads
 
     let mut total_written: u32 = 0;
+    let mut total_received = initial_body.len();
 
     loop {
         if let Some(pos) = find_subsequence(&work[..filled], end_marker) {
             if pos > 0 {
-                storage::append_root_file(sd, TEMP_UPLOAD_NAME, &work[..pos])
-                    .map_err(|_| "write failed")?;
+                if (total_written as usize).saturating_add(pos) > MAX_UPLOAD_BYTES {
+                    let _ = storage::delete_file(sd, TEMP_UPLOAD_NAME);
+                    return Err("file too large");
+                }
+                storage::append_root_file(sd, TEMP_UPLOAD_NAME, &work[..pos]).map_err(|_| {
+                    let _ = storage::delete_file(sd, TEMP_UPLOAD_NAME);
+                    "write failed"
+                })?;
                 total_written += pos as u32;
             }
             finalize_upload(sd, TEMP_UPLOAD_NAME, name_str)?;
@@ -650,55 +770,122 @@ async fn handle_upload(
 
         if filled > end_marker.len() {
             let safe = filled - end_marker.len();
-            storage::append_root_file(sd, TEMP_UPLOAD_NAME, &work[..safe])
-                .map_err(|_| "write failed")?;
+            if (total_written as usize).saturating_add(safe) > MAX_UPLOAD_BYTES {
+                let _ = storage::delete_file(sd, TEMP_UPLOAD_NAME);
+                return Err("file too large");
+            }
+            storage::append_root_file(sd, TEMP_UPLOAD_NAME, &work[..safe]).map_err(|_| {
+                let _ = storage::delete_file(sd, TEMP_UPLOAD_NAME);
+                "write failed"
+            })?;
             total_written += safe as u32;
 
             work.copy_within(safe..filled, 0);
             filled = end_marker.len();
         }
 
+        if total_received >= content_len {
+            let _ = storage::delete_file(sd, TEMP_UPLOAD_NAME);
+            return Err("upload incomplete");
+        }
+        let room = work.len() - filled;
+        let remaining = content_len - total_received;
+        let read_len = room.min(remaining);
         let n = socket
-            .read(&mut work[filled..])
+            .read(&mut work[filled..filled + read_len])
             .await
-            .map_err(|_| "read error during upload")?;
+            .map_err(|_| {
+                let _ = storage::delete_file(sd, TEMP_UPLOAD_NAME);
+                "read error during upload"
+            })?;
         if n == 0 {
             let _ = storage::delete_file(sd, TEMP_UPLOAD_NAME);
             return Err("upload incomplete");
         }
         filled += n;
+        total_received += n;
     }
 }
 
 fn finalize_upload(sd: &SdStorage, temp_name: &str, final_name: &str) -> Result<(), &'static str> {
-    if storage::file_size(sd, final_name).is_ok() {
-        let _ = storage::delete_file(sd, temp_name);
-        return Err("file exists; delete first");
+    let had_existing = storage::file_size(sd, final_name).is_ok();
+
+    if had_existing {
+        if storage::file_size(sd, BACKUP_UPLOAD_NAME).is_ok() {
+            let _ = storage::delete_file(sd, temp_name);
+            return Err("previous upload rollback pending");
+        }
+        if let Err(e) = copy_root_file(sd, final_name, BACKUP_UPLOAD_NAME) {
+            let _ = storage::delete_file(sd, temp_name);
+            return Err(e);
+        }
     }
 
-    storage::write_file(sd, final_name, &[]).map_err(|_| "write failed")?;
+    if let Err(e) = copy_root_file(sd, temp_name, final_name) {
+        let _ = storage::delete_file(sd, temp_name);
+        if had_existing {
+            if restore_root_file(sd, BACKUP_UPLOAD_NAME, final_name).is_ok() {
+                let _ = storage::delete_file(sd, BACKUP_UPLOAD_NAME);
+            } else {
+                log::error!(
+                    "upload: rollback failed; preserving {} for manual recovery",
+                    BACKUP_UPLOAD_NAME
+                );
+                return Err("rollback failed");
+            }
+        }
+        return Err(e);
+    }
 
-    let size = storage::file_size(sd, temp_name).map_err(|_| "read failed")?;
+    let _ = storage::delete_file(sd, temp_name);
+    if had_existing {
+        let _ = storage::delete_file(sd, BACKUP_UPLOAD_NAME);
+    }
+    Ok(())
+}
+
+fn copy_root_file(sd: &SdStorage, src_name: &str, dst_name: &str) -> Result<(), &'static str> {
+    storage::write_file(sd, dst_name, &[]).map_err(|_| "write failed")?;
+
+    let size = match storage::file_size(sd, src_name) {
+        Ok(size) => size,
+        Err(_) => {
+            let _ = storage::delete_file(sd, dst_name);
+            return Err("read failed");
+        }
+    };
     let mut offset = 0u32;
     let mut buf = [0u8; 1024];
     while offset < size {
         let want = (size - offset).min(buf.len() as u32) as usize;
-        let n = storage::read_file_chunk(sd, temp_name, offset, &mut buf[..want])
-            .map_err(|_| "read failed")?;
+        let n = match storage::read_file_chunk(sd, src_name, offset, &mut buf[..want]) {
+            Ok(n) => n,
+            Err(_) => {
+                let _ = storage::delete_file(sd, dst_name);
+                return Err("read failed");
+            }
+        };
         if n == 0 {
-            let _ = storage::delete_file(sd, final_name);
-            let _ = storage::delete_file(sd, temp_name);
+            let _ = storage::delete_file(sd, dst_name);
             return Err("read failed");
         }
-        storage::append_root_file(sd, final_name, &buf[..n]).map_err(|_| {
-            let _ = storage::delete_file(sd, final_name);
-            "write failed"
-        })?;
+        if storage::append_root_file(sd, dst_name, &buf[..n]).is_err() {
+            let _ = storage::delete_file(sd, dst_name);
+            return Err("write failed");
+        }
         offset += n as u32;
     }
 
-    let _ = storage::delete_file(sd, temp_name);
     Ok(())
+}
+
+fn restore_root_file(
+    sd: &SdStorage,
+    backup_name: &str,
+    final_name: &str,
+) -> Result<(), &'static str> {
+    let _ = storage::delete_file(sd, final_name);
+    copy_root_file(sd, backup_name, final_name)
 }
 
 fn extract_path(line: &[u8]) -> &[u8] {
@@ -829,14 +1016,20 @@ fn extract_content_length(headers: &[u8]) -> Option<usize> {
         .iter()
         .position(|&b| b == b'\r' || b == b'\n')
         .unwrap_or(rest.len());
-    let digits = &rest[..end];
+    let mut value_end = end;
+    while value_end > 0 && matches!(rest[value_end - 1], b' ' | b'\t') {
+        value_end -= 1;
+    }
+    let digits = &rest[..value_end];
+    if digits.is_empty() {
+        return None;
+    }
     let mut val: usize = 0;
     for &b in digits {
-        if b.is_ascii_digit() {
-            val = val.saturating_mul(10).saturating_add((b - b'0') as usize);
-        } else {
-            break;
+        if !b.is_ascii_digit() {
+            return None;
         }
+        val = val.checked_mul(10)?.checked_add((b - b'0') as usize)?;
     }
     Some(val)
 }
@@ -850,6 +1043,48 @@ async fn close_socket(socket: &mut TcpSocket<'_>) {
 
 fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn request_authorized(headers: &[u8], expected: u32) -> bool {
+    const HEADER: &[u8] = b"x-pulp-token:";
+    let Some(pos) = headers
+        .windows(HEADER.len())
+        .enumerate()
+        .find_map(|(index, window)| {
+            (window.eq_ignore_ascii_case(HEADER) && (index == 0 || headers[index - 1] == b'\n'))
+                .then_some(index)
+        })
+    else {
+        return false;
+    };
+
+    let mut value = &headers[pos + HEADER.len()..];
+    while value.first().is_some_and(|b| matches!(b, b' ' | b'\t')) {
+        value = &value[1..];
+    }
+    let end = value
+        .iter()
+        .position(|&b| b == b'\r' || b == b'\n')
+        .unwrap_or(value.len());
+    let value = &value[..end];
+    if value.is_empty() || value.len() > 6 {
+        return false;
+    }
+
+    let mut parsed = 0u32;
+    for &byte in value {
+        if !byte.is_ascii_digit() {
+            return false;
+        }
+        let Some(next) = parsed
+            .checked_mul(10)
+            .and_then(|n| n.checked_add((byte - b'0') as u32))
+        else {
+            return false;
+        };
+        parsed = next;
+    }
+    parsed == expected
 }
 
 async fn mdns_respond_once(stack: embassy_net::Stack<'_>, ip_octets: [u8; 4]) {
@@ -939,16 +1174,34 @@ fn build_mdns_response(buf: &mut [u8], ip: [u8; 4]) -> usize {
     MDNS_RESPONSE_LEN
 }
 
-async fn drain_until_back() {
+async fn drain_until_back() -> UploadExit {
     let mapper = ButtonMapper::new();
     loop {
-        let hw = tasks::INPUT_EVENTS.receive().await;
+        let hw = tasks::next_input().await;
+        if hw.requests_sleep() {
+            return UploadExit::Sleep;
+        }
+        #[cfg(feature = "picco")]
+        if let crate::drivers::input::Event::Touch(touch) = hw {
+            if crate::drivers::touch::goes_home(touch) {
+                return UploadExit::Home;
+            }
+            if let crate::drivers::touch::TouchEvent::Tap { x, y } = touch
+                && crate::apps::widgets::touch_layout::contains(
+                    crate::apps::widgets::touch_layout::BACK,
+                    x,
+                    y,
+                )
+            {
+                return UploadExit::Back;
+            }
+        }
         let ev = mapper.map_event(hw);
         if matches!(
             ev,
-            ActionEvent::Press(Action::Back) | ActionEvent::LongPress(Action::Back)
+            Some(ActionEvent::Press(Action::Back) | ActionEvent::LongPress(Action::Back))
         ) {
-            return;
+            return UploadExit::Back;
         }
     }
 }
@@ -961,13 +1214,14 @@ async fn render_screen(
     body: &'static BitmapFont,
     lines: &[&str],
     footer: Option<&str>,
-    bumps: &ButtonFeedback,
+    #[cfg(feature = "x4")] bumps: &ButtonFeedback,
     full_refresh: bool,
 ) {
     let heading_h = heading.line_height;
     let body_h = body.line_height;
     let body_stride = body_h + BODY_LINE_GAP;
 
+    #[cfg(feature = "x4")]
     let heading_region = Region::new(HEADING_X, CONTENT_TOP + 12, HEADING_W, heading_h);
 
     let body_area_top = CONTENT_TOP + 12 + heading_h + 40;
@@ -983,10 +1237,13 @@ async fn render_screen(
     let footer_region = Region::new(BODY_X, FOOTER_Y, BODY_W, body_h);
 
     let draw = |s: &mut StripBuffer| {
+        #[cfg(feature = "x4")]
         BitmapLabel::new(heading_region, "Upload", heading)
             .alignment(Alignment::CenterLeft)
             .draw(s)
             .unwrap();
+        #[cfg(feature = "picco")]
+        crate::apps::widgets::touch_ui::header_with_font(s, "Upload", "", true, heading);
 
         for (i, line) in lines.iter().enumerate() {
             if line.is_empty() {
@@ -1000,20 +1257,31 @@ async fn render_screen(
                 .unwrap();
         }
 
-        if let Some(text) = footer {
+        if let Some(_text) = footer {
+            #[cfg(feature = "x4")]
+            let text = _text;
+            #[cfg(feature = "picco")]
+            let text = "< Back to exit";
             BitmapLabel::new(footer_region, text, body)
                 .alignment(Alignment::Center)
                 .draw(s)
                 .unwrap();
         }
 
+        #[cfg(feature = "x4")]
         bumps.draw(s);
     };
 
-    if full_refresh {
-        epd.full_refresh_async(strip, delay, &draw).await;
+    let ok = if full_refresh {
+        epd.full_refresh_async(strip, delay, &draw).await
     } else {
         epd.partial_refresh_async(strip, delay, 0, 0, SCREEN_W, SCREEN_H, &draw)
-            .await;
+            .await
+    };
+
+    if !ok {
+        log::error!("upload: display refresh timed out, recovering");
+        epd.recover(delay);
+        let _ = epd.full_refresh_async(strip, delay, &draw).await;
     }
 }

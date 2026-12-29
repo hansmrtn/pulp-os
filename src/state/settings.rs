@@ -16,6 +16,11 @@ pub const DEFAULT_READING_THEME: u8 = 1;
 
 use crate::kernel::KernelHandle;
 
+#[cfg(feature = "x4")]
+const SETTINGS_BUFFER_SIZE: usize = 512;
+#[cfg(feature = "picco")]
+const SETTINGS_BUFFER_SIZE: usize = 768;
+
 #[derive(Clone, Copy)]
 pub struct ReadingTheme {
     pub name: &'static str,
@@ -64,6 +69,12 @@ pub struct SystemSettings {
     pub ui_font_size_idx: u8,
     pub reading_theme: u8,
     pub swap_buttons: bool,
+    #[cfg(feature = "picco")]
+    pub brightness: u8,
+    #[cfg(feature = "picco")]
+    pub warmth: u8,
+    #[cfg(feature = "picco")]
+    pub anti_alias: bool,
 }
 
 impl Default for SystemSettings {
@@ -81,6 +92,12 @@ impl SystemSettings {
             ui_font_size_idx: DEFAULT_FONT_SIZE_IDX,
             reading_theme: DEFAULT_READING_THEME,
             swap_buttons: false,
+            #[cfg(feature = "picco")]
+            brightness: 50,
+            #[cfg(feature = "picco")]
+            warmth: 50,
+            #[cfg(feature = "picco")]
+            anti_alias: false,
         }
     }
 
@@ -96,6 +113,11 @@ impl SystemSettings {
         self.book_font_size_idx = self.book_font_size_idx.min(max_font);
         self.ui_font_size_idx = self.ui_font_size_idx.min(max_font);
         self.reading_theme = self.reading_theme.min(NUM_READING_THEMES - 1);
+        #[cfg(feature = "picco")]
+        {
+            self.brightness = self.brightness.min(100);
+            self.warmth = self.warmth.min(100);
+        }
     }
 
     const DEFAULT_MAX_FONT_IDX: u8 = 4;
@@ -169,7 +191,7 @@ impl SettingsStore {
     }
 
     pub fn load(&mut self, k: &mut KernelHandle<'_>) {
-        let mut buf = [0u8; 512];
+        let mut buf = [0u8; SETTINGS_BUFFER_SIZE];
 
         self.settings = SystemSettings::defaults();
         self.wifi = WifiConfig::empty();
@@ -192,7 +214,7 @@ impl SettingsStore {
             return true;
         }
 
-        let mut buf = [0u8; 512];
+        let mut buf = [0u8; SETTINGS_BUFFER_SIZE];
         let len = write_settings_txt(&self.settings, &self.wifi, &mut buf);
         match k.write_app_data(SETTINGS_FILE, &buf[..len]) {
             Ok(_) => {
@@ -280,6 +302,20 @@ fn apply_setting(key: &[u8], val: &[u8], s: &mut SystemSettings, w: &mut WifiCon
         b"swap_buttons" => {
             s.swap_buttons = val == b"1" || val == b"true";
         }
+        #[cfg(feature = "picco")]
+        b"anti_alias" => s.anti_alias = val == b"1" || val == b"true",
+        #[cfg(feature = "picco")]
+        b"brightness" => {
+            if let Some(v) = parse_u16(val) {
+                s.brightness = v.min(100) as u8;
+            }
+        }
+        #[cfg(feature = "picco")]
+        b"warmth" => {
+            if let Some(v) = parse_u16(val) {
+                s.warmth = v.min(100) as u8;
+            }
+        }
         b"wifi_ssid" => w.set_ssid(val),
         b"wifi_pass" => w.set_pass(val),
         _ => {}
@@ -366,8 +402,66 @@ pub fn write_settings_txt(s: &SystemSettings, w: &WifiConfig, buf: &mut [u8]) ->
     wr.put(b"\n# control settings\n");
     wr.kv_num(b"swap_buttons", if s.swap_buttons { 1 } else { 0 });
 
+    #[cfg(feature = "picco")]
+    {
+        wr.put(b"\n# frontlight (0-100)\n");
+        wr.kv_num(b"brightness", s.brightness as u16);
+        wr.kv_num(b"warmth", s.warmth as u16);
+        wr.kv_num(b"anti_alias", u16::from(s.anti_alias));
+    }
+
     wr.put(b"\n# wifi credentials for upload mode\n");
     wr.kv_str(b"wifi_ssid", &w.ssid[..w.ssid_len as usize]);
     wr.kv_str(b"wifi_pass", &w.pass[..w.pass_len as usize]);
     wr.pos
+}
+
+#[cfg(all(test, feature = "picco"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn light_settings_are_optional_and_clamped_without_wrapping() {
+        let mut settings = SystemSettings::defaults();
+        let mut wifi = WifiConfig::empty();
+        parse_settings_txt(b"sleep_timeout=5\n", &mut settings, &mut wifi);
+        assert_eq!((settings.brightness, settings.warmth), (50, 50));
+        parse_settings_txt(b"brightness=256\nwarmth=65535\n", &mut settings, &mut wifi);
+        assert_eq!((settings.brightness, settings.warmth), (100, 100));
+        parse_settings_txt(b"brightness=0\nwarmth=invalid\n", &mut settings, &mut wifi);
+        assert_eq!((settings.brightness, settings.warmth), (0, 100));
+    }
+
+    #[test]
+    fn light_preferences_round_trip_without_truncating_wifi_credentials() {
+        let mut settings = SystemSettings::defaults();
+        settings.brightness = 0;
+        settings.warmth = 73;
+        settings.anti_alias = true;
+        let mut wifi = WifiConfig::empty();
+        wifi.set_ssid(&[b's'; WIFI_SSID_CAP]);
+        wifi.set_pass(&[b'p'; WIFI_PASS_CAP]);
+        let mut buf = [0; SETTINGS_BUFFER_SIZE];
+        let len = write_settings_txt(&settings, &wifi, &mut buf);
+        assert!(len < buf.len() && buf[len - 1] == b'\n');
+        let mut restored = SystemSettings::defaults();
+        let mut restored_wifi = WifiConfig::empty();
+        parse_settings_txt(&buf[..len], &mut restored, &mut restored_wifi);
+        assert_eq!((restored.brightness, restored.warmth), (0, 73));
+        assert!(restored.anti_alias);
+        assert_eq!(restored_wifi.ssid(), wifi.ssid());
+        assert_eq!(restored_wifi.password(), wifi.password());
+    }
+
+    #[test]
+    fn antialias_defaults_off_and_can_be_disabled_again() {
+        let mut settings = SystemSettings::defaults();
+        let mut wifi = WifiConfig::empty();
+        parse_settings_txt(b"sleep_timeout=5\n", &mut settings, &mut wifi);
+        assert!(!settings.anti_alias);
+        parse_settings_txt(b"anti_alias=true\n", &mut settings, &mut wifi);
+        assert!(settings.anti_alias);
+        parse_settings_txt(b"anti_alias=0\n", &mut settings, &mut wifi);
+        assert!(!settings.anti_alias);
+    }
 }

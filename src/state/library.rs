@@ -1,9 +1,21 @@
-use crate::drivers::storage::{DirEntry, DirPage};
+use alloc::vec::Vec;
+
+use crate::drivers::storage::{DirEntry, DirPage, TITLE_CAP};
 use crate::error::{Error, ErrorKind, Result};
 use crate::kernel::KernelHandle;
+use crate::kernel::resource;
 
 const MAX_DIR_ENTRIES: usize = 128;
 pub const TITLES_FILE: &str = "TITLES.BIN";
+
+pub fn is_epub_name(name: &[u8]) -> bool {
+    (name.len() >= 5
+        && name[name.len() - 5] == b'.'
+        && name[name.len() - 4..].eq_ignore_ascii_case(b"EPUB"))
+        || (name.len() >= 4
+            && name[name.len() - 4] == b'.'
+            && name[name.len() - 3..].eq_ignore_ascii_case(b"EPU"))
+}
 
 pub struct LibraryIndex {
     entries: [DirEntry; MAX_DIR_ENTRIES],
@@ -127,17 +139,35 @@ impl LibraryIndex {
         self.valid = false;
     }
 
+    pub fn clear_titles(&mut self, k: &mut KernelHandle<'_>) {
+        let _ = k.write_app_data(TITLES_FILE, &[]);
+        self.valid = false;
+    }
+
+    pub fn count_epubs(&self) -> usize {
+        self.entries[..self.count]
+            .iter()
+            .filter(|e| !e.is_dir && is_epub_name(e.name_str().as_bytes()))
+            .count()
+    }
+
+    pub fn next_epub(&self, from: usize) -> Option<(usize, [u8; 13], u8, u32)> {
+        for i in from..self.count {
+            let e = &self.entries[i];
+            if !e.is_dir && is_epub_name(e.name_str().as_bytes()) {
+                return Some((i, e.name, e.name_len, e.size));
+            }
+        }
+        None
+    }
+
     pub fn next_untitled_epub(&self, from: usize) -> Option<(usize, [u8; 13], u8)> {
         for i in from..self.count {
             let e = &self.entries[i];
             if e.has_real_title() || e.is_dir {
                 continue;
             }
-            let name = e.name_str().as_bytes();
-            if name.len() >= 5
-                && name[name.len() - 5..name.len() - 4] == [b'.']
-                && name[name.len() - 4..].eq_ignore_ascii_case(b"EPUB")
-            {
+            if is_epub_name(e.name_str().as_bytes()) {
                 return Some((i, e.name, e.name_len));
             }
         }
@@ -171,8 +201,19 @@ impl LibraryIndex {
         if index >= self.count {
             return Err(Error::new(ErrorKind::NotFound, "record_title"));
         }
+        let previous = self.entries[index];
+        if previous.has_real_title()
+            && previous.title[..previous.title_len as usize]
+                == title[..title.len().min(crate::drivers::storage::TITLE_CAP)]
+        {
+            return Ok(());
+        }
         self.entries[index].set_title(title);
-        self.rewrite_titles(k)
+        if let Err(e) = self.rewrite_titles(k) {
+            self.entries[index] = previous;
+            return Err(e);
+        }
+        Ok(())
     }
 
     pub fn record_title_by_name(
@@ -193,8 +234,19 @@ impl LibraryIndex {
     }
 
     fn rewrite_titles(&self, k: &mut KernelHandle<'_>) -> Result<()> {
-        k.write_app_data(TITLES_FILE, &[])?;
-
+        // Build one bounded file and commit it with one truncate/write/close
+        // instead of reopening and appending once per title.
+        let max_bytes = self.count.saturating_mul(13 + 1 + TITLE_CAP + 1);
+        if !resource::heap_admission(max_bytes, "title metadata") {
+            return Err(Error::new(
+                ErrorKind::OutOfMemory,
+                "rewrite_titles: heap admission",
+            ));
+        }
+        let mut contents = Vec::new();
+        contents
+            .try_reserve_exact(max_bytes)
+            .map_err(|_| Error::new(ErrorKind::OutOfMemory, "rewrite_titles: alloc"))?;
         let mut line = [0u8; 128];
         for entry in &self.entries[..self.count] {
             if !entry.has_real_title() {
@@ -212,10 +264,10 @@ impl LibraryIndex {
             line[entry.name_len as usize + 1..entry.name_len as usize + 1 + title_len]
                 .copy_from_slice(&entry.title[..title_len]);
             line[line_len - 1] = b'\n';
-            k.append_app_data(TITLES_FILE, &line[..line_len])?;
+            contents.extend_from_slice(&line[..line_len]);
         }
 
-        Ok(())
+        k.write_app_data(TITLES_FILE, &contents)
     }
 }
 
