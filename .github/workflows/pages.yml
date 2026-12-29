@@ -40,7 +40,7 @@ jobs:
 
       - name: Install Xtensa toolchain for Picco (ESP32-S3)
         run: |
-          espup install --targets esp32s3 --export-file ~/export-esp.sh
+          espup install --targets esp32s3 --toolchain-version 1.93.0.0 --export-file ~/export-esp.sh
 
       - name: Build XTEink X4 merged image (ESP32-C3)
         run: |
