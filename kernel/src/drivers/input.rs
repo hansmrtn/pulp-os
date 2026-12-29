@@ -4,27 +4,24 @@
 
 use esp_hal::time::{Duration, Instant};
 
+use super::battery::Reading;
 use crate::board::InputHw;
-use crate::board::button::{Button, ROW1_THRESHOLDS, ROW2_THRESHOLDS, decode_ladder};
+use crate::board::button::Button;
+#[cfg(feature = "x4")]
+use crate::board::button::{ROW1_THRESHOLDS, ROW2_THRESHOLDS, decode_ladder};
 use crate::kernel::timing;
 
 macro_rules! read_averaged {
     ($adc:expr, $pin:expr) => {{
         let mut sum: u32 = 0;
         for _ in 0..timing::ADC_OVERSAMPLE {
-            sum += nb::block!($adc.read_oneshot($pin)).unwrap() as u32;
+            sum += nb::block!($adc.read_oneshot($pin)).unwrap_or(0) as u32;
         }
         (sum / timing::ADC_OVERSAMPLE) as u16
     }};
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Event {
-    Press(Button),
-    Release(Button),
-    LongPress(Button),
-    Repeat(Button),
-}
+pub use super::input_event::Event;
 
 struct EventQueue {
     buf: [Option<Event>; 4],
@@ -42,6 +39,8 @@ impl EventQueue {
                 return;
             }
         }
+
+        log::warn!("input: local queue full, dropping {:?}", ev);
     }
 
     fn pop(&mut self) -> Option<Event> {
@@ -95,6 +94,23 @@ impl InputDriver {
             return self.queue.pop();
         }
 
+        let button = self.poll_buttons();
+        #[cfg(feature = "picco")]
+        if let Some(on) = self.hw.poll_frontlight() {
+            self.queue.push(Event::FrontlightChanged(on));
+        }
+        #[cfg(feature = "picco")]
+        if let Some(on) = self.hw.poll_switch() {
+            self.queue.push(Event::SwitchChanged(on));
+        }
+        #[cfg(feature = "picco")]
+        if let Some(event) = self.hw.poll_touch() {
+            self.queue.push(Event::Touch(event));
+        }
+        button.or_else(|| self.queue.pop())
+    }
+
+    fn poll_buttons(&mut self) -> Option<Event> {
         let raw = self.read_raw();
         let now = Instant::now();
 
@@ -161,21 +177,62 @@ impl InputDriver {
             return Some(Button::Power);
         }
 
-        let mv1 = self.read_averaged_row1();
-        let mv2 = self.read_averaged_row2();
-
-        decode_ladder(mv1, ROW1_THRESHOLDS).or_else(|| decode_ladder(mv2, ROW2_THRESHOLDS))
+        #[cfg(feature = "x4")]
+        {
+            let mv1 = self.read_averaged_row1();
+            let mv2 = self.read_averaged_row2();
+            decode_ladder(mv1, ROW1_THRESHOLDS).or_else(|| decode_ladder(mv2, ROW2_THRESHOLDS))
+        }
+        #[cfg(feature = "picco")]
+        {
+            self.hw.read_button()
+        }
     }
 
+    #[cfg(feature = "x4")]
     fn read_averaged_row1(&mut self) -> u16 {
         read_averaged!(self.hw.adc, &mut self.hw.row1)
     }
 
+    #[cfg(feature = "x4")]
     fn read_averaged_row2(&mut self) -> u16 {
         read_averaged!(self.hw.adc, &mut self.hw.row2)
     }
 
-    pub fn read_battery_mv(&mut self) -> u16 {
-        read_averaged!(self.hw.adc, &mut self.hw.battery)
+    pub fn read_battery(&mut self) -> Reading {
+        #[cfg(feature = "picco")]
+        let charge = self.hw.service_charger();
+        #[cfg(feature = "x4")]
+        let charge = super::battery::ChargeState::Unknown;
+        let adc_mv = read_averaged!(self.hw.adc, &mut self.hw.battery);
+        Reading {
+            millivolts: super::battery::adc_to_battery_mv(adc_mv),
+            charge,
+        }
+    }
+
+    #[cfg(feature = "picco")]
+    pub fn set_frontlight(&mut self, levels: super::light_levels::LightLevels) {
+        self.hw.set_frontlight(levels);
+    }
+
+    #[cfg(feature = "picco")]
+    pub fn set_switch_inverts(&mut self, inverts: bool) {
+        self.hw.set_switch_inverts(inverts);
+    }
+
+    #[cfg(feature = "picco")]
+    pub fn read_clock_utc(&mut self) -> Option<super::rtc_clock::ClockTime> {
+        self.hw.read_clock_utc()
+    }
+
+    #[cfg(feature = "picco")]
+    pub fn write_clock_utc(&mut self, time: super::rtc_clock::ClockTime) {
+        self.hw.write_clock_utc(time);
+    }
+
+    #[cfg(feature = "picco")]
+    pub fn prepare_sleep(&mut self) -> bool {
+        self.hw.prepare_sleep()
     }
 }

@@ -9,6 +9,7 @@
 // when phase3 is skipped, phase1_bw_inv_red writes RED=!BW so DU
 // drives every pixel to the correct BW target without a full GC
 
+use embassy_time::{Duration, with_timeout};
 use embedded_graphics_core::geometry::{OriginDimensions, Size};
 use embedded_hal::digital::{InputPin, OutputPin};
 use embedded_hal::spi::SpiDevice;
@@ -20,6 +21,7 @@ pub const WIDTH: u16 = 800;
 pub const HEIGHT: u16 = 480;
 
 pub const SPI_FREQ_MHZ: u32 = 20;
+pub const BUSY_TIMEOUT_MS: u64 = 5_000;
 
 const POWER_OFF_TIME_MS: u32 = 200; // analog shutdown timeout
 
@@ -32,7 +34,6 @@ pub enum Rotation {
     Deg270,
 }
 
-#[allow(dead_code)]
 mod cmd {
     pub const DRIVER_OUTPUT_CONTROL: u8 = 0x01;
     pub const BOOSTER_SOFT_START: u8 = 0x0C;
@@ -40,7 +41,6 @@ mod cmd {
     pub const DATA_ENTRY_MODE: u8 = 0x11;
     pub const SW_RESET: u8 = 0x12;
     pub const TEMPERATURE_SENSOR: u8 = 0x18;
-    pub const WRITE_TEMP_REGISTER: u8 = 0x1A;
     pub const MASTER_ACTIVATION: u8 = 0x20;
     pub const DISPLAY_UPDATE_CONTROL_1: u8 = 0x21;
     pub const DISPLAY_UPDATE_CONTROL_2: u8 = 0x22;
@@ -505,14 +505,14 @@ where
 
         delay.delay_millis(1);
 
-        for &ram_cmd in &[cmd::WRITE_RAM_RED, cmd::WRITE_RAM_BW] {
-            self.set_partial_ram_area(0, 0, WIDTH, HEIGHT);
-            self.send_command(ram_cmd);
-            delay.delay_millis(1);
+        for i in 0..STRIP_COUNT {
+            let y = i * crate::drivers::strip::STRIP_ROWS;
+            strip.begin_strip(self.rotation, i);
+            draw(strip);
 
-            for i in 0..STRIP_COUNT {
-                strip.begin_strip(self.rotation, i);
-                draw(strip);
+            for &ram_cmd in &[cmd::WRITE_RAM_RED, cmd::WRITE_RAM_BW] {
+                self.set_partial_ram_area(0, y, WIDTH, crate::drivers::strip::STRIP_ROWS);
+                self.send_command(ram_cmd);
                 self.send_data(strip.data());
             }
         }
@@ -533,12 +533,16 @@ where
         self.initial_refresh = false;
     }
 
+    fn send_power_off_cmd(&mut self) {
+        self.send_command(cmd::DISPLAY_UPDATE_CONTROL_2);
+        self.send_data(&[0x83]);
+        self.send_command(cmd::MASTER_ACTIVATION);
+    }
+
     // mode 1: image retained, ~3 uA; requires hw reset to wake
     pub fn enter_deep_sleep(&mut self) {
         if self.power_is_on {
-            self.send_command(cmd::DISPLAY_UPDATE_CONTROL_2);
-            self.send_data(&[0x83]);
-            self.send_command(cmd::MASTER_ACTIVATION);
+            self.send_power_off_cmd();
             self.wait_busy(POWER_OFF_TIME_MS);
             self.power_is_on = false;
         }
@@ -546,6 +550,13 @@ where
         self.send_command(cmd::DEEP_SLEEP);
         self.send_data(&[0x01]);
         self.init_done = false;
+    }
+
+    pub fn recover(&mut self, delay: &mut Delay) {
+        self.power_is_on = false;
+        self.initial_refresh = true;
+        self.reset(delay);
+        self.init_display(delay);
     }
 }
 
@@ -560,19 +571,13 @@ where
         &mut self.busy
     }
 
-    async fn wait_busy_async(&mut self) {
-        let _ = self.busy.wait_for_low().await;
-    }
-
-    pub async fn write_full_frame_async<F>(
-        &mut self,
-        strip: &mut StripBuffer,
-        delay: &mut Delay,
-        draw: &F,
-    ) where
-        F: Fn(&mut StripBuffer),
-    {
-        self.write_full_frame(strip, delay, draw);
+    async fn wait_busy_async(&mut self) -> bool {
+        with_timeout(
+            Duration::from_millis(BUSY_TIMEOUT_MS),
+            self.busy.wait_for_low(),
+        )
+        .await
+        .is_ok()
     }
 
     pub async fn partial_refresh_async<F>(
@@ -584,12 +589,12 @@ where
         w: u16,
         h: u16,
         draw: &F,
-    ) where
+    ) -> bool
+    where
         F: Fn(&mut StripBuffer),
     {
         if self.initial_refresh {
-            self.full_refresh_async(strip, delay, draw).await;
-            return;
+            return self.full_refresh_async(strip, delay, draw).await;
         }
         if !self.init_done {
             self.init_display(delay);
@@ -597,7 +602,7 @@ where
 
         let rs = match self.align_partial_region(x, y, w, h) {
             Some(rs) => rs,
-            None => return,
+            None => return true,
         };
 
         self.write_region_strips(
@@ -613,7 +618,10 @@ where
         );
 
         self.partial_start_du(&rs);
-        self.wait_busy_async().await;
+        if !self.wait_busy_async().await {
+            log::error!("epd: partial refresh BUSY timeout");
+            return false;
+        }
 
         self.write_region_strips_dual(
             strip,
@@ -626,7 +634,7 @@ where
             rs.right_mask,
         );
 
-        self.power_off_async().await;
+        self.power_off_async().await
     }
 
     pub async fn full_refresh_async<F>(
@@ -634,35 +642,38 @@ where
         strip: &mut StripBuffer,
         delay: &mut Delay,
         draw: &F,
-    ) where
+    ) -> bool
+    where
         F: Fn(&mut StripBuffer),
     {
-        self.write_full_frame_async(strip, delay, draw).await;
-        self.update_full_async().await;
-        self.initial_refresh = false;
+        self.write_full_frame(strip, delay, draw);
+        let ok = self.update_full_async().await;
+        if ok {
+            self.initial_refresh = false;
+        }
+        ok
     }
 
-    pub async fn power_off_async(&mut self) {
+    pub async fn power_off_async(&mut self) -> bool {
         if self.power_is_on {
-            self.send_command(cmd::DISPLAY_UPDATE_CONTROL_2);
-            self.send_data(&[0x83]);
-            self.send_command(cmd::MASTER_ACTIVATION);
-            self.wait_busy_async().await;
+            self.send_power_off_cmd();
+            if !self.wait_busy_async().await {
+                log::error!("epd: power-off BUSY timeout");
+                return false;
+            }
             self.power_is_on = false;
         }
+        true
     }
 
-    async fn update_full_async(&mut self) {
-        self.send_command(cmd::DISPLAY_UPDATE_CONTROL_1);
-        self.send_data(&[0x40, 0x00]);
-
-        self.send_command(cmd::DISPLAY_UPDATE_CONTROL_2);
-        self.send_data(&[0xF7]);
-
-        self.send_command(cmd::MASTER_ACTIVATION);
-        self.wait_busy_async().await;
-
+    async fn update_full_async(&mut self) -> bool {
+        self.start_full_update();
+        if !self.wait_busy_async().await {
+            log::error!("epd: full refresh BUSY timeout");
+            return false;
+        }
         self.power_is_on = false;
+        true
     }
 }
 

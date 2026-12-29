@@ -4,16 +4,27 @@
 // live in the apps layer, not the kernel; the kernel's ui/ module
 // holds only font-independent primitives (Region, Alignment, etc)
 
+#[cfg(feature = "picco")]
+pub mod battery_status;
 pub mod bitmap_label;
+#[cfg(feature = "picco")]
+pub mod book_options;
+#[cfg(feature = "x4")]
 pub mod button_feedback;
-pub mod format;
+pub mod control_input;
+pub mod controls;
+pub mod icons;
+#[cfg(feature = "picco")]
+pub mod keyboard;
 pub mod list;
 pub mod quick_menu;
 pub mod selectable_row;
+pub mod touch_layout;
+pub mod touch_ui;
 
 pub use bitmap_label::{BitmapDynLabel, BitmapLabel};
+#[cfg(feature = "x4")]
 pub use button_feedback::{BUTTON_BAR_H, ButtonFeedback};
-pub use format::{draw_position_indicator, fmt_percent, fmt_position};
 pub use list::ListSelection;
 pub use quick_menu::QuickMenu;
-pub use selectable_row::{draw_selection, draw_selection_if_visible, selection_fg};
+pub use selectable_row::draw_selection_if_visible;

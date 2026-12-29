@@ -49,10 +49,15 @@ fn linker_be_nice() {
         std::process::exit(0);
     }
 
-    println!(
-        "cargo:rustc-link-arg=--error-handling-script={}",
-        std::env::current_exe().unwrap().display()
-    );
+    if !std::env::var("TARGET")
+        .unwrap_or_default()
+        .starts_with("xtensa-")
+    {
+        println!(
+            "cargo:rustc-link-arg=--error-handling-script={}",
+            std::env::current_exe().unwrap().display()
+        );
+    }
 }
 
 // build-time font rasterisation: scan assets/fonts/ for TTFs, classify
@@ -406,61 +411,37 @@ fn generate_bitmap_fonts() {
         }
     }
 
-    // bold
-    if let Some(ref path) = bold {
-        let data = fs::read(path).unwrap();
-        let font = fontdue::Font::from_bytes(data.as_slice(), fontdue::FontSettings::default())
-            .expect("failed to parse bold TTF");
-        eprintln!(
-            "cargo:warning=font: rasterising {} body {:.0}/{:.0}/{:.0}/{:.0}/{:.0} px",
-            path.file_name().unwrap().to_string_lossy(),
-            BODY_PX[0].0,
-            BODY_PX[1].0,
-            BODY_PX[2].0,
-            BODY_PX[3].0,
-            BODY_PX[4].0,
-        );
-        for (px, suffix) in &BODY_PX {
-            emit_font(
-                &mut out,
-                &font,
-                &format!("BOLD_BODY_{suffix}"),
-                *px,
-                &ext_codepoints,
+    // bold & italic: body sizes only
+    for (path, prefix, label) in [
+        (&bold, "BOLD_BODY", "bold"),
+        (&italic, "ITALIC_BODY", "italic"),
+    ] {
+        if let Some(path) = path {
+            let data = fs::read(path).unwrap();
+            let font = fontdue::Font::from_bytes(data.as_slice(), fontdue::FontSettings::default())
+                .unwrap_or_else(|_| panic!("failed to parse {} TTF", label));
+            eprintln!(
+                "cargo:warning=font: rasterising {} body {:.0}/{:.0}/{:.0}/{:.0}/{:.0} px",
+                path.file_name().unwrap().to_string_lossy(),
+                BODY_PX[0].0,
+                BODY_PX[1].0,
+                BODY_PX[2].0,
+                BODY_PX[3].0,
+                BODY_PX[4].0,
             );
-        }
-    } else {
-        for (_px, suffix) in &BODY_PX {
-            emit_stub(&mut out, &format!("BOLD_BODY_{suffix}"));
-        }
-    }
-
-    // italic
-    if let Some(ref path) = italic {
-        let data = fs::read(path).unwrap();
-        let font = fontdue::Font::from_bytes(data.as_slice(), fontdue::FontSettings::default())
-            .expect("failed to parse italic TTF");
-        eprintln!(
-            "cargo:warning=font: rasterising {} body {:.0}/{:.0}/{:.0}/{:.0}/{:.0} px",
-            path.file_name().unwrap().to_string_lossy(),
-            BODY_PX[0].0,
-            BODY_PX[1].0,
-            BODY_PX[2].0,
-            BODY_PX[3].0,
-            BODY_PX[4].0,
-        );
-        for (px, suffix) in &BODY_PX {
-            emit_font(
-                &mut out,
-                &font,
-                &format!("ITALIC_BODY_{suffix}"),
-                *px,
-                &ext_codepoints,
-            );
-        }
-    } else {
-        for (_px, suffix) in &BODY_PX {
-            emit_stub(&mut out, &format!("ITALIC_BODY_{suffix}"));
+            for (px, suffix) in &BODY_PX {
+                emit_font(
+                    &mut out,
+                    &font,
+                    &format!("{prefix}_{suffix}"),
+                    *px,
+                    &ext_codepoints,
+                );
+            }
+        } else {
+            for (_px, suffix) in &BODY_PX {
+                emit_stub(&mut out, &format!("{prefix}_{suffix}"));
+            }
         }
     }
 }
@@ -472,6 +453,27 @@ struct RasterGlyph {
     width: u8,
     height: u8,
     bits: Vec<u8>,
+    #[cfg(feature = "picco")]
+    aa_lo_bits: Vec<u8>,
+    #[cfg(feature = "picco")]
+    aa_hi_bits: Vec<u8>,
+}
+
+// Quantize fontdue 8-bit coverage into 4 native e-ink levels tuned for the
+// SE0400NQW47 glass (measured gray levels: white 0%, light 22%, dark 64%, black 100%).
+// 0 = white, 1 = light gray, 2 = dark gray, 3 = black.
+#[cfg(feature = "picco")]
+#[inline]
+fn quantize_4gray(coverage: u8) -> u8 {
+    if coverage < 40 {
+        0
+    } else if coverage < 112 {
+        1
+    } else if coverage < 184 {
+        2
+    } else {
+        3
+    }
 }
 
 fn rasterize_char(font: &fontdue::Font, ch: char, px: f32) -> RasterGlyph {
@@ -480,18 +482,44 @@ fn rasterize_char(font: &fontdue::Font, ch: char, px: f32) -> RasterGlyph {
     let h = metrics.height;
     let row_bytes = w.div_ceil(8);
 
-    // pack coverage to 1-bit MSB-first
+    // pack coverage to 1-bit MSB-first (+ 2-plane 4-level grayscale on Picco)
     let mut bits = Vec::with_capacity(row_bytes * h);
+    #[cfg(feature = "picco")]
+    let mut aa_lo_bits = Vec::with_capacity(row_bytes * h);
+    #[cfg(feature = "picco")]
+    let mut aa_hi_bits = Vec::with_capacity(row_bytes * h);
     for y in 0..h {
         for bx in 0..row_bytes {
             let mut byte = 0u8;
+            #[cfg(feature = "picco")]
+            let mut lo_byte = 0u8;
+            #[cfg(feature = "picco")]
+            let mut hi_byte = 0u8;
             for bit in 0..8usize {
                 let x = bx * 8 + bit;
-                if x < w && coverage[y * w + x] >= THRESHOLD {
-                    byte |= 1 << (7 - bit);
+                if x < w {
+                    let cov = coverage[y * w + x];
+                    if cov >= THRESHOLD {
+                        byte |= 1 << (7 - bit);
+                    }
+                    #[cfg(feature = "picco")]
+                    {
+                        let level = quantize_4gray(cov);
+                        if level & 1 != 0 {
+                            lo_byte |= 1 << (7 - bit);
+                        }
+                        if level & 2 != 0 {
+                            hi_byte |= 1 << (7 - bit);
+                        }
+                    }
                 }
             }
             bits.push(byte);
+            #[cfg(feature = "picco")]
+            {
+                aa_lo_bits.push(lo_byte);
+                aa_hi_bits.push(hi_byte);
+            }
         }
     }
 
@@ -507,7 +535,20 @@ fn rasterize_char(font: &fontdue::Font, ch: char, px: f32) -> RasterGlyph {
         width: w.min(255) as u8,
         height: h.min(255) as u8,
         bits,
+        #[cfg(feature = "picco")]
+        aa_lo_bits,
+        #[cfg(feature = "picco")]
+        aa_hi_bits,
     }
+}
+
+#[derive(Clone, Copy)]
+enum BitmapPlane {
+    Bw,
+    #[cfg(feature = "picco")]
+    AaLo,
+    #[cfg(feature = "picco")]
+    AaHi,
 }
 
 fn emit_font(
@@ -535,29 +576,43 @@ fn emit_font(
         ascii_glyphs.push(g);
     }
 
-    // emit ASCII glyph table
-    writeln!(out, "static {name}_GLYPHS: [BitmapGlyph; GLYPH_COUNT] = [").unwrap();
-    let mut offset: u16 = 0;
-    for (i, g) in ascii_glyphs.iter().enumerate() {
-        let ch = (FIRST_CHAR + i as u8) as char;
-        writeln!(
+    // emit ASCII glyph table + bitmaps
+    let ascii_labels: Vec<String> = (FIRST_CHAR..=LAST_CHAR)
+        .map(|c| format!("{:?}", c as char))
+        .collect();
+    emit_glyph_table(
+        out,
+        &format!("{name}_GLYPHS"),
+        "GLYPH_COUNT",
+        &ascii_glyphs,
+        &ascii_labels,
+    );
+    emit_glyph_bitmaps(
+        out,
+        &format!("{name}_BITMAPS"),
+        ascii_bits_total,
+        &ascii_glyphs,
+        BitmapPlane::Bw,
+    );
+    #[cfg(feature = "picco")]
+    {
+        emit_glyph_bitmaps(
             out,
-            "    BitmapGlyph {{ advance: {:>2}, offset_x: {:>3}, offset_y: {:>4}, width: {:>2}, height: {:>2}, bitmap_offset: {:>5} }}, // {:?}",
-            g.advance, g.offset_x, g.offset_y, g.width, g.height, offset, ch
-        ).unwrap();
-        offset += g.bits.len() as u16;
+            &format!("{name}_AA_LO_BITMAPS"),
+            ascii_bits_total,
+            &ascii_glyphs,
+            BitmapPlane::AaLo,
+        );
+        emit_glyph_bitmaps(
+            out,
+            &format!("{name}_AA_HI_BITMAPS"),
+            ascii_bits_total,
+            &ascii_glyphs,
+            BitmapPlane::AaHi,
+        );
     }
-    writeln!(out, "];").unwrap();
-    writeln!(out).unwrap();
-
-    // emit ASCII bitmap data
-    writeln!(out, "static {name}_BITMAPS: [u8; {ascii_bits_total}] = [").unwrap();
-    emit_bitmap_bytes(out, &ascii_glyphs);
-    writeln!(out, "];").unwrap();
-    writeln!(out).unwrap();
 
     // extended unicode glyphs (sorted by codepoint)
-
     let mut ext_glyphs: Vec<RasterGlyph> = Vec::with_capacity(ext_codepoints.len());
     let mut ext_bits_total: usize = 0;
 
@@ -567,7 +622,6 @@ fn emit_font(
             ext_bits_total += g.bits.len();
             ext_glyphs.push(g);
         } else {
-            // invalid codepoint, push a zero-width space placeholder
             ext_glyphs.push(RasterGlyph {
                 advance: 0,
                 offset_x: 0,
@@ -575,6 +629,10 @@ fn emit_font(
                 width: 0,
                 height: 0,
                 bits: Vec::new(),
+                #[cfg(feature = "picco")]
+                aa_lo_bits: Vec::new(),
+                #[cfg(feature = "picco")]
+                aa_hi_bits: Vec::new(),
             });
         }
     }
@@ -601,33 +659,46 @@ fn emit_font(
     writeln!(out, "];").unwrap();
     writeln!(out).unwrap();
 
-    // emit extended glyph table
-    writeln!(
+    // emit extended glyph table + bitmaps
+    let ext_labels: Vec<String> = ext_codepoints
+        .iter()
+        .map(|&cp| {
+            char::from_u32(cp)
+                .map(|c| format!("{:?}", c))
+                .unwrap_or_else(|| format!("U+{cp:04X}"))
+        })
+        .collect();
+    emit_glyph_table(
         out,
-        "static {name}_EXT_GLYPHS: [BitmapGlyph; {ext_count}] = ["
-    )
-    .unwrap();
-    let mut offset: u16 = 0;
-    for (i, g) in ext_glyphs.iter().enumerate() {
-        let cp = ext_codepoints[i];
-        let ch_display = char::from_u32(cp)
-            .map(|c| format!("{:?}", c))
-            .unwrap_or_else(|| format!("U+{cp:04X}"));
-        writeln!(
+        &format!("{name}_EXT_GLYPHS"),
+        &ext_count.to_string(),
+        &ext_glyphs,
+        &ext_labels,
+    );
+    emit_glyph_bitmaps(
+        out,
+        &format!("{name}_EXT_BITMAPS"),
+        ext_bits_total,
+        &ext_glyphs,
+        BitmapPlane::Bw,
+    );
+    #[cfg(feature = "picco")]
+    {
+        emit_glyph_bitmaps(
             out,
-            "    BitmapGlyph {{ advance: {:>2}, offset_x: {:>3}, offset_y: {:>4}, width: {:>2}, height: {:>2}, bitmap_offset: {:>5} }}, // {}",
-            g.advance, g.offset_x, g.offset_y, g.width, g.height, offset, ch_display
-        ).unwrap();
-        offset += g.bits.len() as u16;
+            &format!("{name}_EXT_AA_LO_BITMAPS"),
+            ext_bits_total,
+            &ext_glyphs,
+            BitmapPlane::AaLo,
+        );
+        emit_glyph_bitmaps(
+            out,
+            &format!("{name}_EXT_AA_HI_BITMAPS"),
+            ext_bits_total,
+            &ext_glyphs,
+            BitmapPlane::AaHi,
+        );
     }
-    writeln!(out, "];").unwrap();
-    writeln!(out).unwrap();
-
-    // emit extended bitmap data
-    writeln!(out, "static {name}_EXT_BITMAPS: [u8; {ext_bits_total}] = [").unwrap();
-    emit_bitmap_bytes(out, &ext_glyphs);
-    writeln!(out, "];").unwrap();
-    writeln!(out).unwrap();
 
     // BitmapFont struct
 
@@ -637,9 +708,51 @@ fn emit_font(
     writeln!(out, "    ext_codepoints: &{name}_EXT_CP,").unwrap();
     writeln!(out, "    ext_glyphs: &{name}_EXT_GLYPHS,").unwrap();
     writeln!(out, "    ext_bitmaps: &{name}_EXT_BITMAPS,").unwrap();
+    #[cfg(feature = "picco")]
+    {
+        writeln!(out, "    aa_lo_bitmaps: &{name}_AA_LO_BITMAPS,").unwrap();
+        writeln!(out, "    aa_hi_bitmaps: &{name}_AA_HI_BITMAPS,").unwrap();
+        writeln!(out, "    ext_aa_lo_bitmaps: &{name}_EXT_AA_LO_BITMAPS,").unwrap();
+        writeln!(out, "    ext_aa_hi_bitmaps: &{name}_EXT_AA_HI_BITMAPS,").unwrap();
+    }
     writeln!(out, "    line_height: {line_height},").unwrap();
     writeln!(out, "    ascent: {ascent},").unwrap();
     writeln!(out, "}};").unwrap();
+    writeln!(out).unwrap();
+}
+
+fn emit_glyph_table(
+    out: &mut fs::File,
+    table_name: &str,
+    count_expr: &str,
+    glyphs: &[RasterGlyph],
+    labels: &[String],
+) {
+    writeln!(out, "static {table_name}: [BitmapGlyph; {count_expr}] = [").unwrap();
+    let mut offset: u16 = 0;
+    for (i, g) in glyphs.iter().enumerate() {
+        let label = labels.get(i).map(|s| s.as_str()).unwrap_or("");
+        writeln!(
+            out,
+            "    BitmapGlyph {{ advance: {:>2}, offset_x: {:>3}, offset_y: {:>4}, width: {:>2}, height: {:>2}, bitmap_offset: {:>5} }}, // {}",
+            g.advance, g.offset_x, g.offset_y, g.width, g.height, offset, label
+        ).unwrap();
+        offset += g.bits.len() as u16;
+    }
+    writeln!(out, "];").unwrap();
+    writeln!(out).unwrap();
+}
+
+fn emit_glyph_bitmaps(
+    out: &mut fs::File,
+    array_name: &str,
+    total: usize,
+    glyphs: &[RasterGlyph],
+    plane: BitmapPlane,
+) {
+    writeln!(out, "static {array_name}: [u8; {total}] = [").unwrap();
+    emit_bitmap_bytes(out, glyphs, plane);
+    writeln!(out, "];").unwrap();
     writeln!(out).unwrap();
 }
 
@@ -652,6 +765,10 @@ fn emit_stub(out: &mut fs::File, name: &str) {
          ext_codepoints: &[], \
          ext_glyphs: &[], \
          ext_bitmaps: &[], \
+         #[cfg(feature = \"picco\")] aa_lo_bitmaps: &[], \
+         #[cfg(feature = \"picco\")] aa_hi_bitmaps: &[], \
+         #[cfg(feature = \"picco\")] ext_aa_lo_bitmaps: &[], \
+         #[cfg(feature = \"picco\")] ext_aa_hi_bitmaps: &[], \
          line_height: 13, \
          ascent: 13 \
          }};"
@@ -660,10 +777,17 @@ fn emit_stub(out: &mut fs::File, name: &str) {
     writeln!(out).unwrap();
 }
 
-fn emit_bitmap_bytes(out: &mut fs::File, glyphs: &[RasterGlyph]) {
+fn emit_bitmap_bytes(out: &mut fs::File, glyphs: &[RasterGlyph], plane: BitmapPlane) {
     let mut col = 0;
     for g in glyphs {
-        for &b in &g.bits {
+        let bits = match plane {
+            BitmapPlane::Bw => &g.bits,
+            #[cfg(feature = "picco")]
+            BitmapPlane::AaLo => &g.aa_lo_bits,
+            #[cfg(feature = "picco")]
+            BitmapPlane::AaHi => &g.aa_hi_bits,
+        };
+        for &b in bits {
             if col == 0 {
                 write!(out, "    ").unwrap();
             }

@@ -8,6 +8,11 @@ description  = "no_std async kernel for pulp-os (scheduling, drivers, storage, E
 license      = "MIT"
 repository   = "https://github.com/hansmrtn/pulp-os"
 
+[features]
+default = ["x4"]
+x4 = ["esp-hal/esp32c3"]
+picco = ["esp-hal/esp32s3", "esp-hal/psram"]
+
 [dependencies]
 esp-hal.workspace             = true
 embassy-executor.workspace    = true

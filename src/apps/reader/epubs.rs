@@ -5,39 +5,58 @@
 // methods that also touch PageState or ReaderApp fields stay on
 // impl ReaderApp (epub_init_opf, epub_index_chapter, bg_cache_step).
 
+use crate::drivers::storage::StreamFile;
 use alloc::vec::Vec;
-use core::cell::RefCell;
 
 use smol_epub::cache;
 use smol_epub::epub;
 
 use crate::error::{Error, ErrorKind};
 use crate::kernel::KernelHandle;
+use crate::kernel::resource;
 use crate::kernel::work_queue;
 
-use super::{BgCacheState, CHAPTER_CACHE_MAX, EOCD_TAIL, EpubState, PAGE_BUF, ReaderApp, ZipIndex};
+use super::{
+    BgCacheState, CACHE_FINGERPRINT_OFFSET, CHAPTER_CACHE_MAX, EOCD_TAIL,
+    EPUB_CENTRAL_DIRECTORY_MAX, EpubState, ReaderApp, ZipIndex,
+};
 
-// one cell shared between reader and writer; safe because
-// stream_strip_entry_async never borrows both simultaneously
-struct CellReader<'a, 'k>(&'a RefCell<&'a mut KernelHandle<'k>>, &'a str);
-// CellWriter appends to a flat cache file in _PULP/ (v3 format)
-struct CellWriter<'a, 'k>(&'a RefCell<&'a mut KernelHandle<'k>>, &'a str);
-
-impl smol_epub::async_io::AsyncReadAt for CellReader<'_, '_> {
-    async fn read_at(&mut self, offset: u32, buf: &mut [u8]) -> Result<usize, &'static str> {
-        self.0
-            .borrow_mut()
-            .read_chunk(self.1, offset, buf)
-            .map_err(|e: Error| -> &'static str { e.into() })
+fn update_fingerprint(hash: &mut u32, data: &[u8]) {
+    for &byte in data {
+        *hash ^= byte as u32;
+        *hash = hash.wrapping_mul(0x0100_0193);
     }
 }
 
-impl smol_epub::async_io::AsyncWriteChunk for CellWriter<'_, '_> {
+fn archive_fingerprint(name: &str, size: u32, central_directory: &[u8]) -> u32 {
+    let mut hash = 0x811c_9dc5;
+    update_fingerprint(&mut hash, name.as_bytes());
+    update_fingerprint(&mut hash, &size.to_le_bytes());
+    update_fingerprint(&mut hash, central_directory);
+    hash
+}
+
+struct BookReader<'k>(StreamFile<'k>);
+
+impl smol_epub::async_io::AsyncReadAt for BookReader<'_> {
+    async fn read_at(&mut self, offset: u32, buf: &mut [u8]) -> Result<usize, &'static str> {
+        self.0.read_at(offset, buf).map_err(Into::into)
+    }
+}
+
+// writes one chapter into the flat cache file in _PULP/ (v3 format)
+struct ChapterWriter<'k> {
+    file: StreamFile<'k>,
+    offset: u32,
+}
+
+impl smol_epub::async_io::AsyncWriteChunk for ChapterWriter<'_> {
     async fn write_chunk(&mut self, data: &[u8]) -> Result<(), &'static str> {
-        self.0
-            .borrow_mut()
-            .append_cache(self.1, data)
-            .map_err(|e: Error| -> &'static str { e.into() })
+        self.file
+            .write_at(self.offset, data)
+            .map_err(|e: Error| -> &'static str { e.into() })?;
+        self.offset += data.len() as u32;
+        Ok(())
     }
 }
 
@@ -73,13 +92,34 @@ impl EpubState {
             epub_size
         );
 
+        let cd_size = cd_size as usize;
+        if cd_size > EPUB_CENTRAL_DIRECTORY_MAX {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                "epub_init_zip: CD too large",
+            ));
+        }
+        if !resource::heap_admission(cd_size, "EPUB central directory") {
+            return Err(Error::new(
+                ErrorKind::OutOfMemory,
+                "epub_init_zip: CD admission",
+            ));
+        }
+
         let mut cd_buf = Vec::new();
         cd_buf
-            .try_reserve_exact(cd_size as usize)
+            .try_reserve_exact(cd_size)
             .map_err(|_| Error::new(ErrorKind::OutOfMemory, "epub_init_zip: CD alloc"))?;
-        cd_buf.resize(cd_size as usize, 0);
+        cd_buf.resize(cd_size, 0);
         super::read_full(k, name, cd_offset, &mut cd_buf)?;
+        self.source_fingerprint = archive_fingerprint(name, epub_size, &cd_buf);
         self.zip.clear();
+        if !resource::heap_admission(cd_size / 2 + 8 * 1024, "EPUB index while CD is retained") {
+            return Err(Error::new(
+                ErrorKind::OutOfMemory,
+                "epub_init_zip: index admission",
+            ));
+        }
         self.zip
             .parse_central_directory(&cd_buf)
             .map_err(|_| Error::new(ErrorKind::ParseFailed, "epub_init_zip: CD parse"))?;
@@ -90,70 +130,79 @@ impl EpubState {
         Ok(())
     }
 
+    // Validate the cache file against the open book and read its chapter table.
+    fn load_cache_table(
+        &mut self,
+        k: &mut KernelHandle<'_>,
+        scratch: &mut [u8],
+    ) -> Result<usize, &'static str> {
+        let cf = self.cache_file;
+        let cf_str = cache::cache_filename_str(&cf);
+
+        let mut header = [0u8; cache::HEADER_SIZE];
+        let n = k
+            .read_cache_chunk(cf_str, 0, &mut header)
+            .map_err(|_| "no file")?;
+        if n < header.len() {
+            return Err("short header");
+        }
+        let hdr = cache::parse_v3_header(&header)?;
+        cache::validate_v3_header(&hdr, self.archive_size, self.name_hash, self.spine.len())?;
+        if !hdr.chapters_complete() {
+            return Err("incomplete");
+        }
+        let fingerprint = &header[CACHE_FINGERPRINT_OFFSET..CACHE_FINGERPRINT_OFFSET + 4];
+        if fingerprint != self.source_fingerprint.to_le_bytes() {
+            return Err("book changed");
+        }
+
+        let count = hdr.chapter_count as usize;
+        let table = scratch
+            .get_mut(..count * cache::CHAPTER_ENTRY_SIZE)
+            .ok_or("table too large")?;
+        let n = k
+            .read_cache_chunk(cf_str, hdr.table_offset(), table)
+            .map_err(|_| "table read failed")?;
+        if n < table.len() {
+            return Err("short table");
+        }
+        cache::parse_chapter_table(table, count, &mut self.chapter_table)?;
+
+        let size = k.cache_file_size(cf_str).map_err(|_| "size read failed")?;
+        let in_file = |&(offset, len): &(u32, u32)| {
+            offset >= hdr.data_offset() && offset.saturating_add(len) <= size
+        };
+        if !self.chapter_table[..count].iter().all(in_file) {
+            return Err("table out of range");
+        }
+        self.cache_end = size;
+        Ok(count)
+    }
+
     pub(super) fn check_cache(
         &mut self,
         k: &mut KernelHandle<'_>,
         scratch: &mut [u8],
     ) -> crate::error::Result<bool> {
-        let cf = self.cache_file;
-        let cf_str = cache::cache_filename_str(&cf);
+        self.cache_end = 0;
+        // image subdir (images stay in _PULP/_XXXXXXX/)
+        let dir = self.cache_dir;
+        k.ensure_app_subdir(cache::dir_name_str(&dir))?;
 
-        // try reading v3 header
-        let hdr_cap = cache::HEADER_SIZE.min(scratch.len());
-        if let Ok(n) = k.read_cache_chunk(cf_str, 0, &mut scratch[..hdr_cap])
-            && n >= cache::HEADER_SIZE
-        {
-            let hdr_buf: &[u8; cache::HEADER_SIZE] =
-                scratch[..cache::HEADER_SIZE].try_into().unwrap();
-            if let Ok(hdr) = cache::parse_v3_header(hdr_buf) {
-                if cache::validate_v3_header(
-                    &hdr,
-                    self.archive_size,
-                    self.name_hash,
-                    self.spine.len(),
-                )
-                .is_ok()
-                    && hdr.chapters_complete()
-                {
-                    // read chapter table
-                    let count = hdr.chapter_count as usize;
-                    let tbl_bytes = count * cache::CHAPTER_ENTRY_SIZE;
-                    let tbl_offset = hdr.table_offset();
-                    if tbl_bytes <= scratch.len() {
-                        if let Ok(tn) =
-                            k.read_cache_chunk(cf_str, tbl_offset, &mut scratch[..tbl_bytes])
-                            && tn >= tbl_bytes
-                        {
-                            if cache::parse_chapter_table(
-                                &scratch[..tbl_bytes],
-                                count,
-                                &mut self.chapter_table,
-                            )
-                            .is_ok()
-                            {
-                                self.chapters_cached = true;
-                                for i in 0..count {
-                                    self.ch_cached[i] = true;
-                                }
-                                // ensure image subdir exists for skip markers
-                                let dir_buf = self.cache_dir;
-                                let dir = cache::dir_name_str(&dir_buf);
-                                let _ = k.ensure_app_subdir(dir);
-                                log::info!("epub: v3 cache hit ({} chapters)", count);
-                                return Ok(true);
-                            }
-                        }
-                    }
-                }
+        match self.load_cache_table(k, scratch) {
+            Ok(count) => {
+                self.chapters_cached = true;
+                self.ch_cached[..count].fill(true);
+                log::info!("epub: v3 cache hit ({} chapters)", count);
+                return Ok(true);
             }
+            Err(reason) => log::info!("epub: cache not usable: {}", reason),
         }
 
         log::info!("epub: building v3 cache for {} chapters", self.spine.len());
-        // ensure image subdir exists (images stay in _PULP/_XXXXXXX/)
-        let dir_buf = self.cache_dir;
-        let dir = cache::dir_name_str(&dir_buf);
-        k.ensure_app_subdir(dir)?;
         self.cache_chapter = 0;
+        self.chapters_cached = false;
+        self.ch_cached = [false; cache::MAX_CACHE_CHAPTERS];
         Ok(false)
     }
 
@@ -162,10 +211,16 @@ impl EpubState {
         k: &mut KernelHandle<'_>,
         title: &[u8],
         filename: &[u8],
-    ) -> crate::error::Result<bool> {
+    ) -> crate::error::Result<()> {
         let cf = self.cache_file;
         let cf_str = cache::cache_filename_str(&cf);
         let spine_len = self.spine.len();
+        if !self.ch_cached[..spine_len].iter().all(|&cached| cached) {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                "epub_finish_cache: incomplete chapters",
+            ));
+        }
 
         // build v3 header with chapters_complete flag
         let mut hdr = cache::CacheHeader::empty();
@@ -184,10 +239,9 @@ impl EpubState {
 
         let mut hdr_buf = [0u8; cache::HEADER_SIZE];
         cache::encode_v3_header(&hdr, &mut hdr_buf);
-        k.write_cache_at(cf_str, 0, &hdr_buf)?;
-
+        hdr_buf[CACHE_FINGERPRINT_OFFSET..CACHE_FINGERPRINT_OFFSET + 4]
+            .copy_from_slice(&self.source_fingerprint.to_le_bytes());
         // write chapter table
-        let tbl_size = spine_len * cache::CHAPTER_ENTRY_SIZE;
         // encode in chunks to avoid large stack buffers
         let mut tbl_buf = [0u8; 8]; // one entry at a time
         for i in 0..spine_len {
@@ -195,11 +249,15 @@ impl EpubState {
             let offset = cache::HEADER_SIZE as u32 + (i * cache::CHAPTER_ENTRY_SIZE) as u32;
             k.write_cache_at(cf_str, offset, &tbl_buf[..cache::CHAPTER_ENTRY_SIZE])?;
         }
-        let _ = tbl_size; // used for clarity above
+
+        // Commit only after every table entry is durable.  An interrupted
+        // build therefore retains the incomplete header and is rebuilt on
+        // the next open instead of looking partially valid.
+        k.write_cache_at(cf_str, 0, &hdr_buf)?;
 
         self.chapters_cached = true;
         log::info!("epub: v3 cache complete ({} chapters)", spine_len);
-        Ok(false)
+        Ok(())
     }
 
     // async streaming chapter cache: decompress, strip HTML, append to v3 flat file.
@@ -219,10 +277,8 @@ impl EpubState {
         let entry_idx = self.spine.items[ch] as usize;
         let entry = *self.zip.entry(entry_idx);
 
-        // if this is the first chapter, create the file with a
-        // placeholder header + empty chapter table so appends start
-        // at the correct data offset
-        if self.cache_chapter == 0 && ch == 0 {
+        // Initialize once so a resumed book can begin at a nonzero chapter.
+        if self.cache_end == 0 {
             let spine_len = self.spine.len();
             let mut init_buf = [0u8; cache::HEADER_SIZE];
             // write a minimal header (will be overwritten by finish_cache)
@@ -232,6 +288,8 @@ impl EpubState {
             hdr.epub_size = self.archive_size;
             hdr.name_hash = self.name_hash;
             cache::encode_v3_header(&hdr, &mut init_buf);
+            init_buf[CACHE_FINGERPRINT_OFFSET..CACHE_FINGERPRINT_OFFSET + 4]
+                .copy_from_slice(&self.source_fingerprint.to_le_bytes());
             k.write_cache(cf_str, &init_buf)?;
             // pad with zeroes for the chapter table
             let tbl_size = spine_len * cache::CHAPTER_ENTRY_SIZE;
@@ -242,16 +300,18 @@ impl EpubState {
                 k.append_cache(cf_str, &zeros[..chunk])?;
                 remaining -= chunk;
             }
+            self.cache_end = k.cache_file_size(cf_str)?;
         }
 
-        // record the offset where this chapter's data starts
-        let ch_offset = k.cache_file_size(cf_str)?;
-        self.chapter_table[ch].0 = ch_offset;
+        // Input can interrupt this at any await. The end offset only moves once
+        // a chapter is complete, so a retry overwrites the abandoned part.
+        let ch_offset = self.cache_end;
 
-        let k_cell = RefCell::new(&mut *k);
-
-        let mut reader = CellReader(&k_cell, epub_name);
-        let mut writer = CellWriter(&k_cell, cf_str);
+        let mut reader = BookReader(k.stream_book(epub_name)?);
+        let mut writer = ChapterWriter {
+            file: k.stream_cache(cf_str)?,
+            offset: ch_offset,
+        };
 
         let text_size = smol_epub::async_io::stream_strip_entry_async(
             &entry,
@@ -262,6 +322,8 @@ impl EpubState {
         .await
         .map_err(|msg| Error::from(msg).with_source("cache_chapter_async: stream"))?;
 
+        writer.file.close()?;
+        self.cache_end = writer.offset;
         self.chapter_table[ch] = (ch_offset, text_size);
         self.ch_cached[ch] = true;
 
@@ -293,12 +355,25 @@ impl EpubState {
             return false;
         }
 
+        // Do not retain a large chapter buffer while the image worker owns
+        // compressed input or decoded output.  Falling back to bounded SD
+        // reads is slower but keeps the high-water peaks disjoint.
+        if !work_queue::is_idle() {
+            self.ch_cache = Vec::new();
+            log::info!("chapter cache: worker active, using bounded SD reads");
+            return false;
+        }
+
         if self.ch_cache.len() == ch_size {
             log::info!("chapter cache: reusing {} bytes in RAM", ch_size);
             return true;
         }
 
         self.ch_cache = Vec::new();
+        if !resource::heap_admission(ch_size, "chapter cache") {
+            log::info!("chapter cache: heap admission denied for {} bytes", ch_size);
+            return false;
+        }
         if self.ch_cache.try_reserve_exact(ch_size).is_err() {
             log::info!("chapter cache: OOM for {} bytes", ch_size);
             return false;
@@ -308,22 +383,20 @@ impl EpubState {
         let cf = self.cache_file;
         let cf_str = cache::cache_filename_str(&cf);
 
-        let mut pos = 0usize;
-        while pos < ch_size {
-            let chunk = (ch_size - pos).min(PAGE_BUF);
-            match k.read_cache_chunk(
-                cf_str,
-                ch_off + pos as u32,
-                &mut self.ch_cache[pos..pos + chunk],
-            ) {
-                Ok(n) if n > 0 => pos += n,
-                Ok(_) => break,
-                Err(e) => {
-                    log::info!("chapter cache: SD read failed at {}: {}", pos, e);
-                    self.ch_cache = Vec::new();
-                    return false;
+        let loaded = k.with_cache_cursor(cf_str, |cursor| {
+            let mut pos = 0;
+            while pos < ch_size {
+                match cursor.read_at(ch_off + pos as u32, &mut self.ch_cache[pos..])? {
+                    0 => return Err(Error::new(ErrorKind::ReadFailed, "chapter cache: short")),
+                    n => pos += n,
                 }
             }
+            Ok(())
+        });
+        if let Err(e) = loaded {
+            log::warn!("chapter cache: {}", e);
+            self.ch_cache = Vec::new();
+            return false;
         }
 
         log::info!(
@@ -341,17 +414,20 @@ impl EpubState {
 }
 
 impl ReaderApp {
-    pub(super) fn epub_init_opf(&mut self, k: &mut KernelHandle<'_>) -> crate::error::Result<()> {
-        let (nb, nl) = self.name_copy();
-        let name = core::str::from_utf8(&nb[..nl]).unwrap_or("");
+    pub(super) fn epub_init_opf(
+        &mut self,
+        shared: &mut crate::state::AppServices,
+        k: &mut KernelHandle<'_>,
+    ) -> crate::error::Result<()> {
+        let name = self.name_copy();
 
         let mut opf_path_buf = [0u8; epub::OPF_PATH_CAP];
         let opf_path_len = if let Some(container_idx) = self.epub.zip.find("META-INF/container.xml")
         {
-            let container_data = super::extract_zip_entry(k, name, &self.epub.zip, container_idx)
-                .map_err(|_| {
-                Error::new(ErrorKind::ReadFailed, "epub_init_opf: container read")
-            })?;
+            let container_data =
+                super::extract_zip_entry(k, name.as_str(), &self.epub.zip, container_idx).map_err(
+                    |_| Error::new(ErrorKind::ReadFailed, "epub_init_opf: container read"),
+                )?;
             let len = epub::parse_container(&container_data, &mut opf_path_buf).map_err(|_| {
                 Error::new(ErrorKind::ParseFailed, "epub_init_opf: container parse")
             })?;
@@ -374,7 +450,7 @@ impl ReaderApp {
             .find(opf_path)
             .or_else(|| self.epub.zip.find_icase(opf_path))
             .ok_or(Error::new(ErrorKind::NotFound, "epub_init_opf: OPF entry"))?;
-        let opf_data = super::extract_zip_entry(k, name, &self.epub.zip, opf_idx)
+        let opf_data = super::extract_zip_entry(k, name.as_str(), &self.epub.zip, opf_idx)
             .map_err(|_| Error::new(ErrorKind::ReadFailed, "epub_init_opf: OPF read"))?;
 
         let opf_dir = opf_path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
@@ -389,6 +465,8 @@ impl ReaderApp {
 
         // defer TOC to NeedToc to avoid stack overflow while OPF is live
         self.epub.toc_source = epub::find_toc_source(&opf_data, opf_dir, &self.epub.zip);
+        #[cfg(feature = "picco")]
+        let cover_index = epub::find_cover_image(&opf_data, opf_dir, &self.epub.zip);
         drop(opf_data);
 
         log::info!(
@@ -400,16 +478,28 @@ impl ReaderApp {
 
         let tlen = self.epub.meta.title_len as usize;
         if tlen > 0 {
-            let n = tlen.min(self.title.len());
+            let mut n = tlen.min(self.title.len());
+            while !self.epub.meta.title_str().is_char_boundary(n) {
+                n -= 1;
+            }
             self.title[..n].copy_from_slice(&self.epub.meta.title[..n]);
             self.title_len = n as u8;
 
-            if let Err(e) = k.save_title(name, self.epub.meta.title_str()) {
+            if let Err(e) = shared.library.record_title_by_name(
+                k,
+                name.as_str().as_bytes(),
+                self.epub.meta.title_str().as_bytes(),
+            ) {
                 log::warn!("epub: failed to save title mapping: {}", e);
             }
         }
 
         self.epub.toc = None;
+        #[cfg(feature = "picco")]
+        {
+            self.opening.card_dirty = true;
+            self.prepare_opening_cover(cover_index, k);
+        }
 
         Ok(())
     }
@@ -432,6 +522,7 @@ impl ReaderApp {
     // awaits cache_chapter_async which yields during deflate
     pub(super) async fn bg_cache_step(&mut self, k: &mut KernelHandle<'_>) {
         match self.epub.bg_cache {
+            BgCacheState::CacheChapter if k.display_busy() => {}
             BgCacheState::CacheChapter => {
                 let spine_len = self.epub.spine.len();
 
@@ -446,8 +537,7 @@ impl ReaderApp {
                 // before continuing the sequential scan; forward/backward
                 // nav stays instant
                 let reading_ch = self.epub.chapter as usize;
-                let (nb, nl) = self.name_copy();
-                let name = core::str::from_utf8(&nb[..nl]).unwrap_or("");
+                let name = self.name_copy();
                 for &adj in &[reading_ch + 1, reading_ch.saturating_sub(1)] {
                     if adj < spine_len && adj != reading_ch && !self.epub.ch_cached[adj] {
                         log::info!(
@@ -455,7 +545,7 @@ impl ReaderApp {
                             adj,
                             reading_ch,
                         );
-                        if let Err(e) = self.epub.cache_chapter_async(k, adj, &name).await {
+                        if let Err(e) = self.epub.cache_chapter_async(k, adj, name.as_str()).await {
                             log::warn!("epub: priority ch{} failed: {}", adj, e);
                         }
                     }
@@ -463,57 +553,36 @@ impl ReaderApp {
 
                 let ch = self.epub.cache_chapter as usize;
                 if ch >= spine_len {
-                    let _ = self.epub.finish_cache(
+                    match self.epub.finish_cache(
                         k,
                         &self.title[..self.title_len as usize],
                         &self.filename[..self.filename_len],
-                    );
+                    ) {
+                        Ok(()) => {}
+                        Err(e) => {
+                            log::warn!("bg: cache finalization failed: {}", e);
+                            self.epub.bg_cache = BgCacheState::Idle;
+                            return;
+                        }
+                    }
                     self.epub.img_cache_ch = self.epub.chapter;
                     self.epub.img_cache_offset = 0;
                     self.epub.img_scan_wrapped = false;
-                    self.epub.skip_large_img = false;
-                    self.epub.img_found_count = 0;
-                    self.epub.img_cached_count = 0;
                     self.epub.bg_cache = BgCacheState::CacheImage;
                     return;
                 }
 
-                match self.epub.cache_chapter_async(k, ch, &name).await {
+                match self.epub.cache_chapter_async(k, ch, name.as_str()).await {
                     Ok(()) => {
                         self.epub.cache_chapter += 1;
-                        // try nearby image dispatch before next chapter
-                        if self.try_dispatch_nearby_image(k) {
-                            self.epub.bg_cache = BgCacheState::WaitNearbyImage;
-                        }
-                        // else stay in CacheChapter
                     }
                     Err(e) => {
-                        log::warn!("bg: ch{} failed: {}, skipping", ch, e);
-                        self.epub.cache_chapter += 1;
+                        log::warn!("bg: ch{} failed: {}, pausing cache", ch, e);
+                        self.epub.bg_cache = BgCacheState::Idle;
                     }
                 }
             }
 
-            BgCacheState::WaitNearbyImage => {
-                match self.epub_recv_image_result(k) {
-                    Ok(Some(_)) => {
-                        if self.try_dispatch_nearby_image(k) {
-                            // stay in WaitNearbyImage
-                        } else {
-                            self.epub.bg_cache = BgCacheState::CacheChapter;
-                        }
-                    }
-                    Ok(None) if work_queue::is_idle() => {
-                        log::warn!("bg: worker idle with no result, recovering");
-                        self.epub.bg_cache = BgCacheState::CacheChapter;
-                    }
-                    Ok(None) => {}
-                    Err(e) => {
-                        log::warn!("bg: nearby image error: {}, continuing", e);
-                        self.epub.bg_cache = BgCacheState::CacheChapter;
-                    }
-                }
-            }
             BgCacheState::CacheImage => {
                 match self.epub_find_and_dispatch_image(k) {
                     Ok(true) => {
@@ -530,18 +599,7 @@ impl ReaderApp {
                     }
                 }
             }
-            BgCacheState::WaitImage => match self.epub_recv_image_result(k) {
-                Ok(Some(_)) => self.epub.bg_cache = BgCacheState::CacheImage,
-                Ok(None) if work_queue::is_idle() => {
-                    log::warn!("bg: worker idle with no result, recovering");
-                    self.epub.bg_cache = BgCacheState::CacheImage;
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    log::warn!("bg: image recv error: {}", e);
-                    self.epub.bg_cache = BgCacheState::CacheImage;
-                }
-            },
+            BgCacheState::WaitImage => self.poll_image_wait(k),
             BgCacheState::Idle => {}
         }
     }

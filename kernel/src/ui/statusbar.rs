@@ -8,11 +8,14 @@ const STACK_PAINT_WORD: u32 = 0xDEAD_BEEF;
 const STACK_GUARD_SKIP: usize = 256;
 
 pub fn paint_stack() {
-    #[cfg(target_arch = "riscv32")]
+    #[cfg(any(target_arch = "riscv32", target_arch = "xtensa"))]
     {
         let sp: usize;
         unsafe {
+            #[cfg(target_arch = "riscv32")]
             core::arch::asm!("mv {}, sp", out(reg) sp);
+            #[cfg(target_arch = "xtensa")]
+            core::arch::asm!("mov {}, a1", out(reg) sp, options(nomem, nostack));
         }
 
         unsafe extern "C" {
@@ -40,11 +43,14 @@ pub fn paint_stack() {
 }
 
 pub fn free_stack_bytes() -> usize {
-    #[cfg(target_arch = "riscv32")]
+    #[cfg(any(target_arch = "riscv32", target_arch = "xtensa"))]
     {
         let sp: usize;
         unsafe {
+            #[cfg(target_arch = "riscv32")]
             core::arch::asm!("mv {}, sp", out(reg) sp);
+            #[cfg(target_arch = "xtensa")]
+            core::arch::asm!("mov {}, a1", out(reg) sp, options(nomem, nostack));
         }
 
         unsafe extern "C" {
@@ -54,14 +60,14 @@ pub fn free_stack_bytes() -> usize {
         sp.saturating_sub(stack_bottom)
     }
 
-    #[cfg(not(target_arch = "riscv32"))]
+    #[cfg(not(any(target_arch = "riscv32", target_arch = "xtensa")))]
     {
         0
     }
 }
 
 pub fn stack_high_water_mark() -> usize {
-    #[cfg(target_arch = "riscv32")]
+    #[cfg(any(target_arch = "riscv32", target_arch = "xtensa"))]
     {
         unsafe extern "C" {
             static _stack_end_cpu0: u8;
@@ -86,7 +92,7 @@ pub fn stack_high_water_mark() -> usize {
         top.saturating_sub(addr)
     }
 
-    #[cfg(not(target_arch = "riscv32"))]
+    #[cfg(not(any(target_arch = "riscv32", target_arch = "xtensa")))]
     {
         0
     }

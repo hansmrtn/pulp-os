@@ -1,6 +1,13 @@
 [target.riscv32imc-unknown-none-elf]
 runner = "espflash flash --monitor --chip esp32c3"
 
+# Never force frame pointers here. Functions that have one adjust the stack by
+# unaligned amounts around calls with more than six argument words (LLVM Xtensa
+# backend), and code below them then silently writes to wrong stack addresses.
+# Backtraces do not need them on this architecture.
+[target.xtensa-esp32s3-none-elf]
+rustflags = ["-C", "link-arg=-nostartfiles"]
+
 [env]
 ESP_LOG="info"
 

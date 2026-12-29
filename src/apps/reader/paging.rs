@@ -10,11 +10,224 @@ use crate::fonts::bitmap::FIRST_CHAR;
 use crate::kernel::KernelHandle;
 
 use super::{
-    DEFAULT_IMG_H, INDENT_PX, LINES_PER_PAGE, LineSpan, MAX_PAGES, NO_PREFETCH, PAGE_BUF,
-    ReaderApp, State, decode_utf8_char,
+    DEFAULT_IMG_H, INDENT_PX, LINES_PER_PAGE, LineSpan, NO_PREFETCH, PAGE_BUF, ReaderApp, State,
+    decode_utf8_char,
 };
 
 impl ReaderApp {
+    fn clear_decoded_page(&mut self) {
+        self.page_images = [const { None }; super::MAX_IMAGES_PER_PAGE];
+        self.fullscreen_img = false;
+    }
+
+    fn process_loaded_page(
+        &mut self,
+        k: &mut KernelHandle<'_>,
+        decode_images: bool,
+    ) -> crate::error::Result<()> {
+        self.prescan_image_heights(Some(&mut *k), self.pg.buf_len);
+        let consumed = self.wrap_lines_counted(self.pg.buf_len);
+        let next_offset = self.pg.current_offset() + consumed as u32;
+
+        // The index was built before this page's image sizes were known. Follow
+        // the page as it is actually shown, or text would be skipped or repeated.
+        let next_page = self.pg.page + 1;
+        if next_page < self.pg.total_pages() && self.pg.page_offset(next_page) != next_offset {
+            self.pg.offsets.truncate(next_page);
+            self.pg.fully_indexed = false;
+        }
+
+        if self.pg.page + 1 >= self.pg.total_pages() && !self.pg.fully_indexed {
+            if self.pg.line_count >= self.max_lines as usize && next_offset < self.file_size {
+                if self.pg.offsets.last().copied() != Some(next_offset) {
+                    self.pg.push_offset(next_offset);
+                } else {
+                    self.pg.fully_indexed = true;
+                }
+            } else {
+                self.pg.fully_indexed = true;
+            }
+        }
+
+        if decode_images {
+            self.decode_page_images(k);
+        } else {
+            self.clear_decoded_page();
+        }
+
+        Ok(())
+    }
+
+    fn prefetch_next_page(&mut self, k: &mut KernelHandle<'_>) {
+        if self.pg.page + 1 >= self.pg.total_pages() {
+            self.pg.clear_prefetch();
+            return;
+        }
+
+        if self.pg.prefetch.len() < PAGE_BUF {
+            if self
+                .pg
+                .prefetch
+                .try_reserve_exact(PAGE_BUF - self.pg.prefetch.len())
+                .is_err()
+            {
+                self.pg.clear_prefetch();
+                return;
+            }
+            self.pg.prefetch.resize(PAGE_BUF, 0);
+        }
+
+        let pf_offset = self.pg.page_offset(self.pg.page + 1);
+        let pf_result = if self.is_epub && self.epub.chapters_cached {
+            let cf_str = self.epub.cache_file_str();
+            let ch = self.epub.chapter as usize;
+            let ch_base = self.epub.chapter_table[ch].0;
+            k.read_cache_chunk(cf_str, ch_base + pf_offset, &mut self.pg.prefetch)
+        } else {
+            let name = self.name_copy();
+            k.read_chunk(name.as_str(), pf_offset, &mut self.pg.prefetch)
+        };
+
+        match pf_result {
+            Ok(n) => {
+                self.pg.prefetch_len = n;
+                self.pg.prefetch_page = self.pg.page + 1;
+            }
+            Err(_) => {
+                self.pg.clear_prefetch();
+            }
+        }
+    }
+
+    fn load_page_with_options(
+        &mut self,
+        k: &mut KernelHandle<'_>,
+        prefetch_next: bool,
+        decode_images: bool,
+    ) -> crate::error::Result<()> {
+        if !self.epub.ch_cache.is_empty() {
+            let start = (self.pg.current_offset() as usize).min(self.epub.ch_cache.len());
+            let end = (start + PAGE_BUF).min(self.epub.ch_cache.len());
+            let n = end - start;
+            if n > 0 {
+                self.pg.buf[..n].copy_from_slice(&self.epub.ch_cache[start..end]);
+            }
+            self.pg.buf_len = n;
+            self.pg.clear_prefetch();
+            let was_indexed = self.pg.fully_indexed;
+            self.process_loaded_page(k, decode_images)?;
+            if was_indexed && !self.pg.fully_indexed {
+                self.index_from(self.pg.page + 1);
+                self.pg.buf[..n].copy_from_slice(&self.epub.ch_cache[start..end]);
+                self.pg.buf_len = n;
+                self.process_loaded_page(k, decode_images)?;
+            }
+            return Ok(());
+        }
+
+        let had_prefetched_page = self.pg.prefetch_page == self.pg.page;
+        let known_prefetch = (prefetch_next && self.pg.page + 1 < self.pg.total_pages())
+            .then_some(self.pg.page_offset(self.pg.page + 1));
+
+        if had_prefetched_page {
+            let pf_len = self.pg.prefetch_len;
+            self.pg.buf[..pf_len].copy_from_slice(&self.pg.prefetch[..pf_len]);
+            self.pg.buf_len = pf_len;
+            self.pg.clear_prefetch();
+        }
+
+        if self.is_epub && self.epub.chapters_cached {
+            let cf = self.epub.cache_file;
+            let cf_str = super::cache::cache_filename_str(&cf);
+            let ch = self.epub.chapter as usize;
+            let ch_base = self.epub.chapter_table[ch].0;
+            let page_offset = ch_base + self.pg.current_offset();
+
+            k.with_cache_cursor(cf_str, |cursor| {
+                if !had_prefetched_page {
+                    self.pg.buf_len = cursor.read_at(page_offset, &mut self.pg.buf)?;
+                }
+
+                if let Some(pf_offset) = known_prefetch {
+                    if self.pg.prefetch.len() < PAGE_BUF
+                        && self
+                            .pg
+                            .prefetch
+                            .try_reserve_exact(PAGE_BUF - self.pg.prefetch.len())
+                            .is_ok()
+                    {
+                        self.pg.prefetch.resize(PAGE_BUF, 0);
+                    }
+                    if self.pg.prefetch.len() >= PAGE_BUF {
+                        self.pg.prefetch_len =
+                            cursor.read_at(ch_base + pf_offset, &mut self.pg.prefetch)?;
+                        self.pg.prefetch_page = self.pg.page + 1;
+                    }
+                }
+
+                Ok(())
+            })?;
+        } else {
+            let name = self.name_copy();
+            k.with_file_cursor(name.as_str(), |cursor| {
+                if self.file_size == 0 {
+                    self.file_size = cursor.len()?;
+                    log::info!(
+                        "reader: opened {} ({} bytes)",
+                        name.as_str(),
+                        self.file_size
+                    );
+                    if self.file_size == 0 {
+                        self.pg.buf_len = 0;
+                        return Ok(());
+                    }
+                }
+
+                if !had_prefetched_page {
+                    self.pg.buf_len = cursor.read_at(self.pg.current_offset(), &mut self.pg.buf)?;
+                }
+
+                if let Some(pf_offset) = known_prefetch {
+                    if self.pg.prefetch.len() < PAGE_BUF
+                        && self
+                            .pg
+                            .prefetch
+                            .try_reserve_exact(PAGE_BUF - self.pg.prefetch.len())
+                            .is_ok()
+                    {
+                        self.pg.prefetch.resize(PAGE_BUF, 0);
+                    }
+                    if self.pg.prefetch.len() >= PAGE_BUF {
+                        self.pg.prefetch_len = cursor.read_at(pf_offset, &mut self.pg.prefetch)?;
+                        self.pg.prefetch_page = self.pg.page + 1;
+                    }
+                }
+
+                Ok(())
+            })?;
+
+            if self.file_size == 0 {
+                self.pg.fully_indexed = true;
+                self.pg.line_count = 0;
+                self.clear_decoded_page();
+                self.pg.clear_prefetch();
+                return Ok(());
+            }
+        }
+
+        self.process_loaded_page(k, decode_images)?;
+
+        if prefetch_next {
+            if self.pg.prefetch_page != self.pg.page + 1 {
+                self.prefetch_next_page(k);
+            }
+        } else {
+            self.pg.clear_prefetch();
+        }
+
+        Ok(())
+    }
+
     pub(super) fn wrap_lines_counted(&mut self, n: usize) -> usize {
         let fonts_copy = self.fonts;
 
@@ -93,14 +306,14 @@ impl ReaderApp {
 
     pub(super) fn reset_paging(&mut self) {
         self.pg.page = 0;
-        self.pg.offsets[0] = 0;
-        self.pg.total_pages = 1;
+        self.pg.offsets.clear();
+        self.pg.offsets.push(0);
         self.pg.fully_indexed = false;
+        self.pg.index_limited = false;
         self.pg.buf_len = 0;
         self.pg.line_count = 0;
-        self.pg.prefetch_page = NO_PREFETCH;
-        self.pg.prefetch_len = 0;
-        self.page_img = None;
+        self.pg.clear_prefetch();
+        self.page_images = [const { None }; super::MAX_IMAGES_PER_PAGE];
         self.fullscreen_img = false;
     }
 
@@ -108,153 +321,62 @@ impl ReaderApp {
         &mut self,
         k: &mut KernelHandle<'_>,
     ) -> crate::error::Result<()> {
-        if !self.epub.ch_cache.is_empty() {
-            let start = (self.pg.offsets[self.pg.page] as usize).min(self.epub.ch_cache.len());
-            let end = (start + PAGE_BUF).min(self.epub.ch_cache.len());
-            let n = end - start;
-            if n > 0 {
-                self.pg.buf[..n].copy_from_slice(&self.epub.ch_cache[start..end]);
-            }
-            self.pg.buf_len = n;
-            self.pg.prefetch_page = NO_PREFETCH;
-            self.pg.prefetch_len = 0;
-            self.prescan_image_heights(k, n);
-            self.wrap_lines_counted(n);
-            self.decode_page_images(k);
-            return Ok(());
-        }
-
-        let (nb, nl) = self.name_copy();
-        let name = core::str::from_utf8(&nb[..nl]).unwrap_or("");
-
-        if self.pg.prefetch_page == self.pg.page {
-            let pf_len = self.pg.prefetch_len;
-            self.pg.buf[..pf_len].copy_from_slice(&self.pg.prefetch[..pf_len]);
-            self.pg.buf_len = pf_len;
-            self.pg.prefetch_page = NO_PREFETCH;
-            self.pg.prefetch_len = 0;
-        } else if self.is_epub && self.epub.chapters_cached {
-            let cf_str = self.epub.cache_file_str();
-            let ch = self.epub.chapter as usize;
-            let ch_base = self.epub.chapter_table[ch].0;
-            let n = k.read_cache_chunk(
-                cf_str,
-                ch_base + self.pg.offsets[self.pg.page],
-                &mut self.pg.buf,
-            )?;
-            self.pg.buf_len = n;
-        } else if self.file_size == 0 {
-            let (size, n) = k.read_file_start(name, &mut self.pg.buf)?;
-            self.file_size = size;
-            self.pg.buf_len = n;
-            log::info!("reader: opened {} ({} bytes)", name, size);
-
-            if size == 0 {
-                self.pg.fully_indexed = true;
-                self.pg.line_count = 0;
-                return Ok(());
-            }
-        } else {
-            let n = k.read_chunk(name, self.pg.offsets[self.pg.page], &mut self.pg.buf)?;
-            self.pg.buf_len = n;
-        }
-
-        self.prescan_image_heights(k, self.pg.buf_len);
-        let consumed = self.wrap_lines_counted(self.pg.buf_len);
-        let next_offset = self.pg.offsets[self.pg.page] + consumed as u32;
-
-        if self.pg.page + 1 >= self.pg.total_pages && !self.pg.fully_indexed {
-            if self.pg.line_count >= self.max_lines as usize && next_offset < self.file_size {
-                if self.pg.total_pages < MAX_PAGES {
-                    self.pg.offsets[self.pg.total_pages] = next_offset;
-                    self.pg.total_pages += 1;
-                } else {
-                    self.pg.fully_indexed = true;
-                }
-            } else {
-                self.pg.fully_indexed = true;
-            }
-        }
-
-        if self.pg.page + 1 < self.pg.total_pages {
-            if self.pg.prefetch.len() < PAGE_BUF {
-                self.pg.prefetch.resize(PAGE_BUF, 0);
-            }
-            let pf_offset = self.pg.offsets[self.pg.page + 1];
-            let pf_result = if self.is_epub && self.epub.chapters_cached {
-                let cf_str = self.epub.cache_file_str();
-                let ch = self.epub.chapter as usize;
-                let ch_base = self.epub.chapter_table[ch].0;
-                k.read_cache_chunk(cf_str, ch_base + pf_offset, &mut self.pg.prefetch)
-            } else {
-                k.read_chunk(name, pf_offset, &mut self.pg.prefetch)
-            };
-            match pf_result {
-                Ok(n) => {
-                    self.pg.prefetch_len = n;
-                    self.pg.prefetch_page = self.pg.page + 1;
-                }
-                Err(_) => {
-                    self.pg.prefetch_page = NO_PREFETCH;
-                    self.pg.prefetch_len = 0;
-                }
-            }
-        } else {
-            self.pg.prefetch_page = NO_PREFETCH;
-            self.pg.prefetch_len = 0;
-        }
-
-        self.decode_page_images(k);
-        Ok(())
+        self.load_page_with_options(k, true, true)
     }
 
-    pub(super) fn preindex_all_pages(&mut self) {
-        if self.epub.ch_cache.is_empty() {
+    pub(super) fn load_for_index_only(
+        &mut self,
+        k: &mut KernelHandle<'_>,
+    ) -> crate::error::Result<()> {
+        self.load_page_with_options(k, false, false)
+    }
+
+    // Lay out the chapter held in RAM from a page whose offset is known to
+    // the end. Overwrites the page buffer.
+    pub(super) fn index_from(&mut self, page: usize) {
+        let total = self.epub.ch_cache.len();
+        if total == 0 || page >= self.pg.total_pages() {
             return;
         }
+        self.pg.offsets.truncate(page + 1);
+        self.pg.index_limited = false;
 
-        let total = self.epub.ch_cache.len();
-        self.pg.offsets[0] = 0;
-        self.pg.total_pages = 1;
-
-        let mut offset = 0usize;
-        while offset < total && self.pg.total_pages < MAX_PAGES {
+        let mut offset = self.pg.page_offset(page) as usize;
+        while offset < total {
             let end = (offset + PAGE_BUF).min(total);
             let n = end - offset;
             self.pg.buf[..n].copy_from_slice(&self.epub.ch_cache[offset..end]);
             self.pg.buf_len = n;
-
-            let consumed = self.wrap_lines_counted(n);
-            let next_offset = offset + consumed;
-
-            if self.pg.line_count >= self.max_lines as usize && next_offset < total {
-                self.pg.offsets[self.pg.total_pages] = next_offset as u32;
-                self.pg.total_pages += 1;
-                offset = next_offset;
-            } else {
+            self.prescan_image_heights(None, n);
+            let next = offset + self.wrap_lines_counted(n);
+            if self.pg.line_count < self.max_lines as usize
+                || next >= total
+                || !self.pg.push_offset(next as u32)
+            {
                 break;
             }
+            offset = next;
         }
 
-        self.pg.fully_indexed = true;
-        log::info!("chapter pre-indexed: {} pages", self.pg.total_pages);
+        self.pg.fully_indexed = !self.pg.index_limited;
+        log::info!("chapter indexed: {} pages", self.pg.total_pages());
     }
 
     pub(super) fn scan_to_last_page(
         &mut self,
         k: &mut KernelHandle<'_>,
     ) -> crate::error::Result<()> {
-        while !self.pg.fully_indexed && self.pg.total_pages < MAX_PAGES {
-            self.pg.page = self.pg.total_pages - 1;
-            self.load_and_prefetch(k)?;
-            if self.pg.page + 1 < self.pg.total_pages {
+        while !self.pg.fully_indexed {
+            self.pg.page = self.pg.total_pages() - 1;
+            self.load_for_index_only(k)?;
+            if self.pg.page + 1 < self.pg.total_pages() {
                 self.pg.page += 1;
             } else {
                 break;
             }
         }
-        if self.pg.total_pages > 0 {
-            self.pg.page = self.pg.total_pages - 1;
+        if self.pg.total_pages() > 0 {
+            self.pg.page = self.pg.total_pages() - 1;
         }
         self.pg.prefetch_page = NO_PREFETCH;
         self.load_and_prefetch(k)
@@ -265,7 +387,7 @@ impl ReaderApp {
             return false;
         }
 
-        if self.pg.page + 1 < self.pg.total_pages {
+        if self.pg.page + 1 < self.pg.total_pages() {
             self.pg.page += 1;
             self.state = State::NeedPage;
             return true;
@@ -318,8 +440,8 @@ impl ReaderApp {
                 return true;
             }
         } else {
-            let last = if self.pg.total_pages > 0 {
-                self.pg.total_pages - 1
+            let last = if self.pg.total_pages() > 0 {
+                self.pg.total_pages() - 1
             } else {
                 0
             };
@@ -400,15 +522,7 @@ pub(super) fn wrap_proportional(
 
     #[inline]
     fn current_style(bold: bool, italic: bool, heading: bool) -> fonts::Style {
-        if heading {
-            fonts::Style::Heading
-        } else if bold {
-            fonts::Style::Bold
-        } else if italic {
-            fonts::Style::Italic
-        } else {
-            fonts::Style::Regular
-        }
+        LineSpan::style_from_flags(LineSpan::pack_flags(bold, italic, heading))
     }
 
     macro_rules! emit {

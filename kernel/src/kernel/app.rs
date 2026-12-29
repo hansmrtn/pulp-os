@@ -17,7 +17,6 @@ use embassy_time::Instant;
 use esp_hal::delay::Delay;
 
 use crate::board::Epd;
-use crate::board::action::ActionEvent;
 use crate::drivers::input::Event;
 use crate::drivers::sdcard::SdStorage;
 #[allow(unused_imports)]
@@ -25,8 +24,6 @@ use crate::drivers::strip::StripBuffer;
 use crate::ui::Region;
 
 use super::KernelHandle;
-use super::bookmarks::BookmarkCache;
-use super::config::{SystemSettings, WifiConfig};
 
 pub const MAX_APP_ACTIONS: usize = 6;
 
@@ -71,8 +68,6 @@ impl QuickAction {
     }
 }
 
-pub const RECENT_FILE: &str = "RECENT";
-
 // distros define their own AppId enum and implement this trait
 // the kernel uses HOME to initialise the nav stack and reset on
 // Transition::Home; nothing else about the concrete variants is
@@ -80,11 +75,6 @@ pub const RECENT_FILE: &str = "RECENT";
 
 pub trait AppIdType: Copy + Eq + core::fmt::Debug {
     const HOME: Self;
-}
-
-#[derive(Clone, Copy, Debug)]
-pub enum PendingSetting {
-    BookFontSize(u8),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,8 +89,114 @@ pub enum Transition<Id> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Redraw {
     None,
-    Partial(Region),
+    Partial(DirtyRegions),
     Full,
+}
+
+const MAX_DIRTY_REGIONS: usize = 4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirtyRegions {
+    rects: [Region; MAX_DIRTY_REGIONS],
+    count: u8,
+}
+
+impl DirtyRegions {
+    pub const fn new() -> Self {
+        Self {
+            rects: [Region::new(0, 0, 0, 0); MAX_DIRTY_REGIONS],
+            count: 0,
+        }
+    }
+
+    pub const fn from_region(region: Region) -> Self {
+        let mut rects = [Region::new(0, 0, 0, 0); MAX_DIRTY_REGIONS];
+        rects[0] = region;
+        Self { rects, count: 1 }
+    }
+
+    pub fn as_slice(&self) -> &[Region] {
+        &self.rects[..self.count as usize]
+    }
+
+    pub fn union_all(&self) -> Option<Region> {
+        let mut rects = self.as_slice().iter().copied();
+        let mut union = rects.next()?;
+        for region in rects {
+            union = union.union(region);
+        }
+        Some(union)
+    }
+
+    pub fn push(&mut self, mut region: Region) {
+        if region.is_empty() {
+            return;
+        }
+
+        let mut i = 0usize;
+        while i < self.count as usize {
+            let existing = self.rects[i];
+            if existing.contains(region) {
+                return;
+            }
+            if region.contains(existing) || region.touches_or_intersects(existing) {
+                region = region.union(existing);
+                self.remove_at(i);
+                i = 0;
+                continue;
+            }
+            i += 1;
+        }
+
+        if (self.count as usize) < MAX_DIRTY_REGIONS {
+            self.rects[self.count as usize] = region;
+            self.count += 1;
+            return;
+        }
+
+        let mut best_idx = 0usize;
+        let mut best_cost = u32::MAX;
+        for i in 0..MAX_DIRTY_REGIONS {
+            let merged = self.rects[i].union(region);
+            let cost = merged.area() - self.rects[i].area();
+            if cost < best_cost {
+                best_cost = cost;
+                best_idx = i;
+            }
+        }
+
+        self.rects[best_idx] = self.rects[best_idx].union(region);
+        self.compact_overlaps();
+    }
+
+    fn compact_overlaps(&mut self) {
+        let mut i = 0usize;
+        while i < self.count as usize {
+            let mut j = i + 1;
+            while j < self.count as usize {
+                if self.rects[i].touches_or_intersects(self.rects[j]) {
+                    self.rects[i] = self.rects[i].union(self.rects[j]);
+                    self.remove_at(j);
+                } else {
+                    j += 1;
+                }
+            }
+            i += 1;
+        }
+    }
+
+    fn remove_at(&mut self, idx: usize) {
+        let count = self.count as usize;
+        if idx >= count {
+            return;
+        }
+
+        for i in idx + 1..count {
+            self.rects[i - 1] = self.rects[i];
+        }
+        self.count -= 1;
+        self.rects[self.count as usize] = Region::new(0, 0, 0, 0);
+    }
 }
 
 const MSG_BUF_SIZE: usize = 64;
@@ -171,10 +267,15 @@ impl AppContext {
     pub fn request_partial_redraw(&mut self, region: Region) {
         match self.redraw {
             Redraw::Full => {}
-            Redraw::Partial(existing) => {
-                self.redraw = Redraw::Partial(existing.union(region));
+            Redraw::Partial(mut existing) => {
+                existing.push(region);
+                self.redraw = Redraw::Partial(existing);
             }
-            Redraw::None => self.redraw = Redraw::Partial(region),
+            Redraw::None => {
+                let mut dirty = DirtyRegions::new();
+                dirty.push(region);
+                self.redraw = Redraw::Partial(dirty);
+            }
         }
     }
 
@@ -191,12 +292,14 @@ impl AppContext {
     // should coalesce into a single refresh
     #[inline]
     pub fn mark_dirty_coalesced(&mut self, region: Region) {
-        use super::timing;
+        self.mark_dirty_coalesced_for(region, super::timing::COALESCE_WINDOW_MS);
+    }
+
+    pub fn mark_dirty_coalesced_for(&mut self, region: Region, milliseconds: u64) {
         self.request_partial_redraw(region);
         if !self.immediate && self.coalesce_until.is_none() {
-            self.coalesce_until = Some(
-                Instant::now() + embassy_time::Duration::from_millis(timing::COALESCE_WINDOW_MS),
-            );
+            self.coalesce_until =
+                Some(Instant::now() + embassy_time::Duration::from_millis(milliseconds));
         }
     }
 
@@ -216,7 +319,17 @@ impl AppContext {
     }
 
     pub fn take_redraw(&mut self) -> Redraw {
-        let r = self.redraw;
+        let r = match self.redraw {
+            // immediate UI interactions should land in one physical
+            // partial refresh; otherwise old/new rows and status bits
+            // visibly update in sequence and feel sluggish.
+            Redraw::Partial(regions) if self.immediate => regions
+                .union_all()
+                .map(DirtyRegions::from_region)
+                .map(Redraw::Partial)
+                .unwrap_or(Redraw::None),
+            other => other,
+        };
         self.redraw = Redraw::None;
         self.coalesce_until = None;
         self.immediate = false;
@@ -230,9 +343,22 @@ impl AppContext {
     // auto-marks the region dirty so the next render shows it.
     pub fn set_loading(&mut self, region: Region, msg: &str, pct: u8) {
         let n = msg.len().min(LOADING_BUF_SIZE);
-        self.loading_buf[..n].copy_from_slice(&msg.as_bytes()[..n]);
+        let pct = pct.min(100);
+        let msg_bytes = &msg.as_bytes()[..n];
+
+        let unchanged = self.loading_active
+            && self.loading_region == region
+            && self.loading_pct == pct
+            && self.loading_len as usize == n
+            && self.loading_buf[..n] == *msg_bytes;
+
+        if unchanged {
+            return;
+        }
+
+        self.loading_buf[..n].copy_from_slice(msg_bytes);
         self.loading_len = n as u8;
-        self.loading_pct = pct.min(100);
+        self.loading_pct = pct;
         self.loading_region = region;
 
         self.loading_active = true;
@@ -270,49 +396,6 @@ impl AppContext {
     pub fn loading_region(&self) -> Region {
         self.loading_region
     }
-}
-
-// background is async for epub streaming (stream_strip_entry_async);
-// other app impls compile to immediately-ready futures
-#[allow(async_fn_in_trait)]
-pub trait App<Id> {
-    fn on_enter(&mut self, ctx: &mut AppContext, k: &mut KernelHandle<'_>);
-
-    fn on_exit(&mut self) {}
-
-    fn on_suspend(&mut self) {
-        self.on_exit();
-    }
-
-    fn on_resume(&mut self, ctx: &mut AppContext, k: &mut KernelHandle<'_>) {
-        self.on_enter(ctx, k);
-    }
-
-    fn on_event(&mut self, event: ActionEvent, ctx: &mut AppContext) -> Transition<Id>;
-
-    fn quick_actions(&self) -> &[QuickAction] {
-        &[]
-    }
-
-    fn on_quick_trigger(&mut self, _id: u8, _ctx: &mut AppContext) {}
-
-    fn on_quick_cycle_update(&mut self, _id: u8, _value: u8, _ctx: &mut AppContext) {}
-
-    fn draw(&self, strip: &mut StripBuffer);
-
-    async fn background(&mut self, _ctx: &mut AppContext, _k: &mut KernelHandle<'_>) {}
-
-    fn pending_setting(&self) -> Option<PendingSetting> {
-        None
-    }
-
-    fn save_state(&self, _bm: &mut BookmarkCache) {}
-
-    fn has_background_when_suspended(&self) -> bool {
-        false
-    }
-
-    fn background_suspended(&mut self, _k: &mut KernelHandle<'_>) {}
 }
 
 const MAX_STACK_DEPTH: usize = 4;
@@ -386,6 +469,19 @@ impl<Id: AppIdType> Launcher<Id> {
             Transition::None => return None,
 
             Transition::Push(id) => {
+                #[cfg(feature = "picco")]
+                if let Some(index) = self.stack[..self.depth]
+                    .iter()
+                    .position(|&entry| entry == id)
+                {
+                    self.depth = index + 1;
+                    return (id != old).then_some(NavEvent {
+                        from: old,
+                        to: id,
+                        suspend: false,
+                        resume: true,
+                    });
+                }
                 if self.depth >= MAX_STACK_DEPTH {
                     log::warn!(
                         "nav stack full (depth {}), Push({:?}) degraded to Replace",
@@ -449,7 +545,7 @@ pub trait AppLayer {
 
     // active app and event dispatch
     fn active(&self) -> Self::Id;
-    fn dispatch_event(&mut self, event: Event, bm: &mut BookmarkCache) -> Transition<Self::Id>;
+    fn dispatch_event(&mut self, event: Event) -> Transition<Self::Id>;
     fn apply_transition(&mut self, t: Transition<Self::Id>, k: &mut KernelHandle<'_>);
 
     // background work (SD I/O, caching); async for epub streaming
@@ -463,27 +559,24 @@ pub trait AppLayer {
     fn ctx_mut(&mut self) -> &mut AppContext;
 
     // system configuration
-    fn system_settings(&self) -> &SystemSettings;
-    fn settings_loaded(&self) -> bool;
+    fn sleep_timeout(&self) -> u16;
     fn ghost_clear_every(&self) -> u32;
-    fn wifi_config(&self) -> &WifiConfig;
+    fn is_inverted(&self) -> bool {
+        false
+    }
 
     // boot-time init: load settings, populate caches, enter first app
     fn load_eager_settings(&mut self, k: &mut KernelHandle<'_>);
     fn load_initial_state(&mut self, k: &mut KernelHandle<'_>);
     fn enter_initial(&mut self, k: &mut KernelHandle<'_>);
 
-    // session persistence: save/restore active app across sleep/wake
-    // using RTC FAST memory (survives deep sleep, zeroed on power-on)
-    //
-    // collect_session writes app state to the provided RtcSession struct
-    // apply_session restores app state from RtcSession, returns true if successful
-    fn collect_session(&self, session: &mut super::rtc_session::RtcSession);
-    fn apply_session(
-        &mut self,
-        session: &super::rtc_session::RtcSession,
-        k: &mut KernelHandle<'_>,
-    ) -> bool;
+    // distro-owned persistence hooks
+    fn housekeeping(&mut self, k: &mut KernelHandle<'_>);
+    fn prepare_sleep(&mut self, k: &mut KernelHandle<'_>);
+
+    // resume payload encode/decode; kernel stores the opaque bytes in RTC FAST
+    fn save_resume_data(&self, out: &mut [u8]) -> Option<usize>;
+    fn restore_resume_data(&mut self, data: &[u8], k: &mut KernelHandle<'_>) -> bool;
 
     // true when the active app wants to take over the main loop
     // (e.g. wifi upload mode bypasses the normal event dispatch)
@@ -501,12 +594,17 @@ pub trait AppLayer {
         _strip: &mut StripBuffer,
         _delay: &mut Delay,
         _sd: &SdStorage,
-    ) {
+    ) -> Transition<Self::Id> {
+        Transition::Pop
     }
 
     // true when deferred input during EPD refresh should be
     // suppressed (e.g. quick menu overlay is open)
     fn suppress_deferred_input(&self) -> bool {
+        false
+    }
+
+    fn take_sleep_request(&mut self) -> bool {
         false
     }
 }

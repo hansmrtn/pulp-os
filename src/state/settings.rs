@@ -1,53 +1,32 @@
-// system configuration: key=value text in _PULP/SETTINGS.TXT
-//
-// SystemSettings and WifiConfig are kernel-owned configuration;
-// the SettingsApp in apps/ provides the UI for editing them
-
 pub const SETTINGS_FILE: &str = "SETTINGS.TXT";
 
-// default sleep timeout in minutes
 pub const DEFAULT_SLEEP_TIMEOUT: u16 = 10;
-
-// maximum sleep timeout in minutes
 pub const MAX_SLEEP_TIMEOUT: u16 = 120;
-
-// increment step for sleep timeout adjustment
 pub const SLEEP_TIMEOUT_STEP: u16 = 5;
 
-// default ghost clear interval
 pub const DEFAULT_GHOST_CLEAR: u8 = 10;
-
-// minimum ghost clear interval
 pub const MIN_GHOST_CLEAR: u8 = 5;
-
-// maximum ghost clear interval
 pub const MAX_GHOST_CLEAR: u8 = 100;
-
-// increment step for ghost clear adjustment
 pub const GHOST_CLEAR_STEP: u8 = 5;
 
-// default font size index (0=XSmall, 1=Small, 2=Medium, 3=Large, 4=XLarge)
 pub const DEFAULT_FONT_SIZE_IDX: u8 = 2;
-
-// reading themes: named presets for margins, spacing, and overall feel.
-// each theme bundles margin_h, margin_v, line_spacing_pct into one
-// user-friendly selection instead of exposing raw pixel values.
-//
-// theme index is stored as a single u8 in SETTINGS.TXT:
-//   0 = Compact   – narrow margins, tight spacing, max content
-//   1 = Default   – balanced for most books
-//   2 = Relaxed   – wider margins, looser spacing, easier on the eyes
-//   3 = Spacious  – large margins, generous spacing, paperback feel
 
 pub const NUM_READING_THEMES: u8 = 4;
 pub const DEFAULT_READING_THEME: u8 = 1;
 
+use crate::kernel::KernelHandle;
+
+#[cfg(feature = "x4")]
+const SETTINGS_BUFFER_SIZE: usize = 512;
+#[cfg(feature = "picco")]
+const SETTINGS_BUFFER_SIZE: usize = 768;
+
 #[derive(Clone, Copy)]
 pub struct ReadingTheme {
     pub name: &'static str,
-    pub margin_h: u16,         // horizontal margin in pixels
-    pub margin_v: u16,         // vertical margin (top offset) in pixels
-    pub line_spacing_pct: u16, // line spacing as percentage (100 = font native)
+    pub margin_h: u16,
+    pub margin_v: u16,
+    pub line_spacing_pct: u16,
 }
 
 pub const READING_THEMES: [ReadingTheme; NUM_READING_THEMES as usize] = [
@@ -77,7 +56,6 @@ pub const READING_THEMES: [ReadingTheme; NUM_READING_THEMES as usize] = [
     },
 ];
 
-// look up the active reading theme by index; falls back to Default
 pub fn reading_theme(idx: u8) -> &'static ReadingTheme {
     let i = (idx as usize).min(READING_THEMES.len() - 1);
     &READING_THEMES[i]
@@ -85,19 +63,23 @@ pub fn reading_theme(idx: u8) -> &'static ReadingTheme {
 
 #[derive(Clone, Copy)]
 pub struct SystemSettings {
-    // power settings
-    pub sleep_timeout: u16,    // minutes idle before sleep; 0 = never
-    pub ghost_clear_every: u8, // partial refreshes before forced full GC
-
-    // font settings
-    pub book_font_size_idx: u8, // 0 = XSmall, 1 = Small, 2 = Medium, 3 = Large, 4 = XLarge
-    pub ui_font_size_idx: u8,   // 0 = XSmall, 1 = Small, 2 = Medium, 3 = Large, 4 = XLarge
-
-    // reading settings
-    pub reading_theme: u8, // index into READING_THEMES
-
-    // control settings
-    pub swap_buttons: bool, // swap Back/Select with Left/Right physical buttons
+    pub sleep_timeout: u16,
+    pub ghost_clear_every: u8,
+    pub book_font_size_idx: u8,
+    pub ui_font_size_idx: u8,
+    pub reading_theme: u8,
+    pub swap_buttons: bool,
+    pub inverted: bool,
+    #[cfg(feature = "picco")]
+    pub brightness: u8,
+    #[cfg(feature = "picco")]
+    pub warmth: u8,
+    #[cfg(feature = "picco")]
+    pub anti_alias: bool,
+    #[cfg(feature = "picco")]
+    pub switch_invert: bool,
+    #[cfg(feature = "picco")]
+    pub tz_offset: i8,
 }
 
 impl Default for SystemSettings {
@@ -115,6 +97,17 @@ impl SystemSettings {
             ui_font_size_idx: DEFAULT_FONT_SIZE_IDX,
             reading_theme: DEFAULT_READING_THEME,
             swap_buttons: false,
+            inverted: false,
+            #[cfg(feature = "picco")]
+            brightness: 50,
+            #[cfg(feature = "picco")]
+            warmth: 50,
+            #[cfg(feature = "picco")]
+            anti_alias: false,
+            #[cfg(feature = "picco")]
+            switch_invert: false,
+            #[cfg(feature = "picco")]
+            tz_offset: -8,
         }
     }
 
@@ -130,15 +123,21 @@ impl SystemSettings {
         self.book_font_size_idx = self.book_font_size_idx.min(max_font);
         self.ui_font_size_idx = self.ui_font_size_idx.min(max_font);
         self.reading_theme = self.reading_theme.min(NUM_READING_THEMES - 1);
+        #[cfg(feature = "picco")]
+        {
+            self.brightness = self.brightness.min(100);
+            self.warmth = self.warmth.min(100);
+            self.tz_offset = self.tz_offset.clamp(-12, 14);
+        }
     }
 
-    // reasonable default - override via sanitize_with_max_font
     const DEFAULT_MAX_FONT_IDX: u8 = 4;
 }
 
 pub const WIFI_SSID_CAP: usize = 32;
 pub const WIFI_PASS_CAP: usize = 63;
 
+#[derive(Clone, Copy)]
 pub struct WifiConfig {
     ssid: [u8; WIFI_SSID_CAP],
     ssid_len: u8,
@@ -168,16 +167,97 @@ impl WifiConfig {
         self.ssid_len > 0
     }
 
-    fn set_ssid(&mut self, val: &[u8]) {
+    pub fn set_ssid(&mut self, val: &[u8]) {
         let n = val.len().min(WIFI_SSID_CAP);
         self.ssid[..n].copy_from_slice(&val[..n]);
         self.ssid_len = n as u8;
     }
 
-    fn set_pass(&mut self, val: &[u8]) {
+    pub fn set_pass(&mut self, val: &[u8]) {
         let n = val.len().min(WIFI_PASS_CAP);
         self.pass[..n].copy_from_slice(&val[..n]);
         self.pass_len = n as u8;
+    }
+}
+
+pub struct SettingsStore {
+    settings: SystemSettings,
+    wifi: WifiConfig,
+    dirty: bool,
+}
+
+impl Default for SettingsStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SettingsStore {
+    pub const fn new() -> Self {
+        Self {
+            settings: SystemSettings::defaults(),
+            wifi: WifiConfig::empty(),
+            dirty: false,
+        }
+    }
+
+    pub fn load(&mut self, k: &mut KernelHandle<'_>) {
+        let mut buf = [0u8; SETTINGS_BUFFER_SIZE];
+
+        self.settings = SystemSettings::defaults();
+        self.wifi = WifiConfig::empty();
+
+        match k.read_app_data_start(SETTINGS_FILE, &mut buf) {
+            Ok((_size, n)) if n > 0 => {
+                parse_settings_txt(&buf[..n], &mut self.settings, &mut self.wifi);
+                self.settings.sanitize();
+                log::info!("settings: loaded from {}", SETTINGS_FILE);
+            }
+            _ => {
+                log::info!("settings: no file found, using defaults");
+            }
+        }
+        self.dirty = false;
+    }
+
+    pub fn save_if_dirty(&mut self, k: &mut KernelHandle<'_>) -> bool {
+        if !self.dirty {
+            return true;
+        }
+
+        let mut buf = [0u8; SETTINGS_BUFFER_SIZE];
+        let len = write_settings_txt(&self.settings, &self.wifi, &mut buf);
+        match k.write_app_data(SETTINGS_FILE, &buf[..len]) {
+            Ok(_) => {
+                self.dirty = false;
+                log::info!("settings: saved to {}", SETTINGS_FILE);
+                true
+            }
+            Err(e) => {
+                log::error!("settings: save failed: {}", e);
+                false
+            }
+        }
+    }
+
+    pub fn system_settings(&self) -> &SystemSettings {
+        &self.settings
+    }
+
+    pub fn system_settings_mut(&mut self) -> &mut SystemSettings {
+        &mut self.settings
+    }
+
+    pub fn wifi_config(&self) -> &WifiConfig {
+        &self.wifi
+    }
+
+    pub fn wifi_config_mut(&mut self) -> &mut WifiConfig {
+        &mut self.wifi
+    }
+
+    pub fn mark_dirty(&mut self) {
+        self.dirty = true;
     }
 }
 
@@ -236,6 +316,35 @@ fn apply_setting(key: &[u8], val: &[u8], s: &mut SystemSettings, w: &mut WifiCon
         }
         b"swap_buttons" => {
             s.swap_buttons = val == b"1" || val == b"true";
+        }
+        b"inverted" => {
+            s.inverted = val == b"1" || val == b"true";
+        }
+        #[cfg(feature = "picco")]
+        b"anti_alias" => s.anti_alias = val == b"1" || val == b"true",
+        #[cfg(feature = "picco")]
+        b"switch_invert" => s.switch_invert = val == b"1" || val == b"true",
+        #[cfg(feature = "picco")]
+        b"tz_offset" => {
+            if let Some(neg) = val.strip_prefix(b"-") {
+                if let Some(v) = parse_u16(neg) {
+                    s.tz_offset = (-(v as i16)).clamp(-12, 14) as i8;
+                }
+            } else if let Some(v) = parse_u16(val.strip_prefix(b"+").unwrap_or(val)) {
+                s.tz_offset = (v as i16).clamp(-12, 14) as i8;
+            }
+        }
+        #[cfg(feature = "picco")]
+        b"brightness" => {
+            if let Some(v) = parse_u16(val) {
+                s.brightness = v.min(100) as u8;
+            }
+        }
+        #[cfg(feature = "picco")]
+        b"warmth" => {
+            if let Some(v) = parse_u16(val) {
+                s.warmth = v.min(100) as u8;
+            }
         }
         b"wifi_ssid" => w.set_ssid(val),
         b"wifi_pass" => w.set_pass(val),
@@ -322,9 +431,77 @@ pub fn write_settings_txt(s: &SystemSettings, w: &WifiConfig, buf: &mut [u8]) ->
 
     wr.put(b"\n# control settings\n");
     wr.kv_num(b"swap_buttons", if s.swap_buttons { 1 } else { 0 });
+    wr.kv_num(b"inverted", u16::from(s.inverted));
+
+    #[cfg(feature = "picco")]
+    {
+        wr.put(b"\n# frontlight (0-100)\n");
+        wr.kv_num(b"brightness", s.brightness as u16);
+        wr.kv_num(b"warmth", s.warmth as u16);
+        wr.kv_num(b"anti_alias", u16::from(s.anti_alias));
+        wr.kv_num(b"switch_invert", u16::from(s.switch_invert));
+        wr.put(b"tz_offset=");
+        if s.tz_offset < 0 {
+            wr.put(b"-");
+            wr.put_u16((-s.tz_offset) as u16);
+        } else {
+            wr.put_u16(s.tz_offset as u16);
+        }
+        wr.put(b"\n");
+    }
 
     wr.put(b"\n# wifi credentials for upload mode\n");
     wr.kv_str(b"wifi_ssid", &w.ssid[..w.ssid_len as usize]);
     wr.kv_str(b"wifi_pass", &w.pass[..w.pass_len as usize]);
     wr.pos
+}
+
+#[cfg(all(test, feature = "picco"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn light_settings_are_optional_and_clamped_without_wrapping() {
+        let mut settings = SystemSettings::defaults();
+        let mut wifi = WifiConfig::empty();
+        parse_settings_txt(b"sleep_timeout=5\n", &mut settings, &mut wifi);
+        assert_eq!((settings.brightness, settings.warmth), (50, 50));
+        parse_settings_txt(b"brightness=256\nwarmth=65535\n", &mut settings, &mut wifi);
+        assert_eq!((settings.brightness, settings.warmth), (100, 100));
+        parse_settings_txt(b"brightness=0\nwarmth=invalid\n", &mut settings, &mut wifi);
+        assert_eq!((settings.brightness, settings.warmth), (0, 100));
+    }
+
+    #[test]
+    fn light_preferences_round_trip_without_truncating_wifi_credentials() {
+        let mut settings = SystemSettings::defaults();
+        settings.brightness = 0;
+        settings.warmth = 73;
+        settings.anti_alias = true;
+        let mut wifi = WifiConfig::empty();
+        wifi.set_ssid(&[b's'; WIFI_SSID_CAP]);
+        wifi.set_pass(&[b'p'; WIFI_PASS_CAP]);
+        let mut buf = [0; SETTINGS_BUFFER_SIZE];
+        let len = write_settings_txt(&settings, &wifi, &mut buf);
+        assert!(len < buf.len() && buf[len - 1] == b'\n');
+        let mut restored = SystemSettings::defaults();
+        let mut restored_wifi = WifiConfig::empty();
+        parse_settings_txt(&buf[..len], &mut restored, &mut restored_wifi);
+        assert_eq!((restored.brightness, restored.warmth), (0, 73));
+        assert!(restored.anti_alias);
+        assert_eq!(restored_wifi.ssid(), wifi.ssid());
+        assert_eq!(restored_wifi.password(), wifi.password());
+    }
+
+    #[test]
+    fn antialias_defaults_off_and_can_be_disabled_again() {
+        let mut settings = SystemSettings::defaults();
+        let mut wifi = WifiConfig::empty();
+        parse_settings_txt(b"sleep_timeout=5\n", &mut settings, &mut wifi);
+        assert!(!settings.anti_alias);
+        parse_settings_txt(b"anti_alias=true\n", &mut settings, &mut wifi);
+        assert!(settings.anti_alias);
+        parse_settings_txt(b"anti_alias=0\n", &mut settings, &mut wifi);
+        assert!(!settings.anti_alias);
+    }
 }

@@ -1,5 +1,8 @@
 mod epubs;
-mod images;
+pub(in crate::apps) mod images;
+pub(in crate::apps) mod marks;
+#[cfg(feature = "picco")]
+mod opening;
 mod paging;
 
 pub use pulp_kernel::util::decode_utf8_char;
@@ -11,6 +14,7 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::fmt::Write;
 
+use embassy_time::Instant;
 use embedded_graphics::mono_font::MonoTextStyle;
 use embedded_graphics::mono_font::ascii::FONT_9X18;
 use embedded_graphics::pixelcolor::BinaryColor;
@@ -26,10 +30,14 @@ use crate::error::{Error, ErrorKind};
 use crate::fonts;
 use crate::kernel::KernelHandle;
 use crate::kernel::QuickAction;
-use crate::kernel::bookmarks;
 use crate::kernel::work_queue;
 use crate::kernel::work_queue::DecodedImage;
-use crate::ui::{Alignment, CONTENT_TOP, HEADER_W, Region, StackFmt, TITLE_Y_OFFSET};
+use crate::state::AppServices;
+use crate::state::bookmarks;
+use crate::state::settings;
+use crate::ui::{Alignment, Region, StackFmt};
+#[cfg(feature = "x4")]
+use crate::ui::{CONTENT_TOP, HEADER_W, TITLE_Y_OFFSET};
 use smol_epub::cache;
 use smol_epub::epub::{self, EpubMeta, EpubSpine, EpubToc, TocSource};
 use smol_epub::html_strip::{
@@ -41,34 +49,56 @@ use smol_epub::zip::{self, ZipIndex};
 // this never changes; only the text content area responds to the reading theme.
 pub(super) const MARGIN: u16 = 8;
 
+#[cfg(feature = "x4")]
 pub(super) const HEADER_Y: u16 = CONTENT_TOP + TITLE_Y_OFFSET - 2; // slightly tighter
+#[cfg(feature = "x4")]
 pub(super) const HEADER_H: u16 = 16;
 
+#[cfg(feature = "x4")]
 pub(super) const TEXT_Y: u16 = HEADER_Y + HEADER_H + 2;
+#[cfg(feature = "picco")]
+pub(super) const TEXT_Y: u16 = 16;
 
 pub(super) const LINE_H: u16 = 20;
 
 pub(super) const CHARS_PER_LINE: usize = 51;
 
+#[cfg(feature = "x4")]
 pub(super) const LINES_PER_PAGE: usize = 37;
+#[cfg(feature = "picco")]
+pub(super) const LINES_PER_PAGE: usize = 48;
 
 pub(super) const PAGE_BUF: usize = 8192;
+// Bounds the page index of one chapter (4 bytes per page, grown on demand).
+// Must exceed any real chapter: books converted to a single file do exist.
+pub(super) const MAX_PAGES: usize = 16384;
 
-pub(super) const MAX_PAGES: usize = 512;
-
+#[cfg(feature = "x4")]
 pub(super) const HEADER_REGION: Region = Region::new(MARGIN, HEADER_Y, HEADER_W, HEADER_H);
 
+#[cfg(feature = "x4")]
 const STATUS_X: u16 = MARGIN + HEADER_W + 8;
+#[cfg(feature = "x4")]
 const STATUS_W: u16 = SCREEN_W - STATUS_X - MARGIN;
+#[cfg(feature = "x4")]
 pub(super) const STATUS_REGION: Region = Region::new(STATUS_X, HEADER_Y, STATUS_W, HEADER_H);
+#[cfg(feature = "picco")]
+pub(super) const STATUS_REGION: Region = Region::new(24, 776, 432, 20);
 
+#[cfg(feature = "x4")]
 pub(super) const PAGE_REGION: Region = Region::new(0, HEADER_Y, SCREEN_W, SCREEN_H - HEADER_Y);
+#[cfg(feature = "picco")]
+pub(super) const PAGE_REGION: Region = Region::new(0, 0, SCREEN_W, SCREEN_H);
 
 pub(super) const NO_PREFETCH: usize = usize::MAX;
 
 pub(super) const TEXT_W: u32 = (SCREEN_W - 2 * MARGIN) as u32;
 
-pub(super) const TEXT_AREA_H: u16 = SCREEN_H - TEXT_Y - 4;
+#[cfg(feature = "x4")]
+const READER_BOTTOM: u16 = SCREEN_H;
+#[cfg(feature = "picco")]
+const READER_BOTTOM: u16 = SCREEN_H - 16;
+pub(super) const TEXT_AREA_H: u16 = READER_BOTTOM - TEXT_Y - 8;
 
 pub(super) const EOCD_TAIL: usize = 512;
 
@@ -79,7 +109,7 @@ pub(super) const MAX_IMAGES_PER_PAGE: usize = 8;
 
 // default image height budget (half text area) used when actual
 // dimensions are unavailable (e.g. uncached deflated images, or
-// during preindex_all_pages where no pre-scan runs)
+// while indexing a whole chapter)
 pub(super) const DEFAULT_IMG_H: u16 = 350;
 
 // inline images are capped at this fraction of the text area height.
@@ -93,7 +123,125 @@ pub(super) fn inline_img_max_h(text_area_h: u16) -> u16 {
     ((text_area_h as u32 * INLINE_IMG_MAX_PCT as u32) / 100) as u16
 }
 
-pub(super) const CHAPTER_CACHE_MAX: usize = 98304;
+#[cfg(all(test, feature = "picco"))]
+mod touch_tests {
+    use super::*;
+
+    #[test]
+    fn repeated_layout_changes_preserve_the_position_before_reflow_finishes() {
+        let mut reader = ReaderApp::new();
+        reader.set_preferred_style(0, 0);
+        reader.filename[..8].copy_from_slice(b"BOOK.TXT");
+        reader.filename_len = 8;
+        reader.state = State::Ready;
+        reader.pg.offsets.extend_from_slice(&[0, 4096, 8192]);
+        reader.pg.page = 1;
+        reader.epub.chapter = 4;
+        let mut ctx = AppContext::new();
+        reader.change_reading_style(1, 0, &mut ctx);
+        reader.change_reading_style(2, 1, &mut ctx);
+        assert_eq!(reader.byte_offset(), 4096);
+        assert_eq!(reader.chapter(), 4);
+    }
+
+    #[test]
+    fn browsing_contents_stays_in_contents_and_only_a_row_tap_changes_chapter() {
+        let mut reader = ReaderApp::new();
+        reader.set_preferred_style(0, 0);
+        reader.set_ui_font_size(2);
+        reader.is_epub = true;
+        reader.epub.spine.count = 30;
+        let mut toc = Box::new(EpubToc::new());
+        toc.count = 30;
+        for i in 0..30 {
+            toc.entries[i].spine_idx = i as u16;
+        }
+        reader.epub.toc = Some(toc);
+        reader.state = State::ShowToc;
+        let mut ctx = AppContext::new();
+        reader.browse_contents(true, &mut ctx);
+        let target = reader.epub.toc_scroll;
+        assert!(target > 0);
+        assert!(reader.is_contents());
+        assert_eq!(reader.chapter(), 0);
+        reader.on_touch(
+            100,
+            crate::apps::widgets::touch_layout::LIST_TOP + 20,
+            &mut ctx,
+            &mut AppServices::new(),
+        );
+        assert_eq!(reader.chapter() as usize, target);
+        assert!(!reader.is_contents());
+        assert_eq!(reader.byte_offset(), 0);
+    }
+
+    #[test]
+    fn learning_an_image_size_never_skips_or_repeats_text() {
+        use crate::apps::reader::images::{ImageSizes, image_key};
+        let mut reader = std::boxed::Box::new(ReaderApp::new());
+        let mut k = KernelHandle::default();
+        reader.apply_font_metrics();
+        reader.is_epub = true;
+        reader.state = State::Ready;
+        reader.epub.chapters_cached = true;
+        reader.epub.spine.count = 1;
+        // central directory with a single entry, "a.htm"
+        let mut directory = std::vec![0u8; 46];
+        directory[..4].copy_from_slice(b"PK\x01\x02");
+        directory[28] = 5;
+        directory.extend_from_slice(b"a.htm");
+        reader.epub.zip.parse_central_directory(&directory).unwrap();
+        let mut text = std::vec::Vec::new();
+        for i in 0..400 {
+            if i % 23 == 7 {
+                text.extend_from_slice(&[MARKER, smol_epub::html_strip::IMG_REF, 5]);
+                text.extend_from_slice(b"a.gif");
+                text.push(b'\n');
+            }
+            text.extend_from_slice(
+                std::format!("paragraph {i} with several words in it\n").as_bytes(),
+            );
+        }
+        reader.file_size = text.len() as u32;
+        reader.epub.ch_cache = text;
+        reader.reset_paging();
+        reader.index_from(0);
+        let estimated = reader.pg.offsets.clone();
+
+        for height in [5, 120] {
+            reader.image_sizes = ImageSizes::new();
+            let key = image_key(
+                cache::fnv1a(b"a.gif"),
+                reader.epub.source_fingerprint,
+                reader.text_w,
+                reader.text_area_h,
+            );
+            reader.image_sizes.put(key, height);
+            reader.pg.page = 0;
+            loop {
+                reader.load_for_index_only(&mut k).unwrap();
+                let shown = reader.wrap_lines_counted(reader.pg.buf_len) as u32;
+                let end = reader.pg.current_offset() + shown;
+                if reader.pg.page + 1 == reader.pg.total_pages() {
+                    assert_eq!(end, reader.file_size);
+                    break;
+                }
+                assert_eq!(reader.pg.page_offset(reader.pg.page + 1), end);
+                reader.pg.page += 1;
+            }
+            assert!(reader.pg.fully_indexed);
+            assert_ne!(reader.pg.offsets, estimated);
+        }
+    }
+}
+
+#[cfg(feature = "x4")]
+pub(super) const CHAPTER_CACHE_MAX: usize = 96 * 1024;
+// PSRAM holds even single-file books, which makes page turns SD-free
+#[cfg(feature = "picco")]
+pub(super) const CHAPTER_CACHE_MAX: usize = 2 * 1024 * 1024;
+pub(super) const CACHE_FINGERPRINT_OFFSET: usize = 120;
+pub(super) const EPUB_CENTRAL_DIRECTORY_MAX: usize = 64 * 1024;
 
 // images <= this size are dispatched to async worker for decoding;
 // images > this size are decoded on main loop via streaming SD reads
@@ -108,16 +256,27 @@ pub(super) const POSITION_OVERLAY: Region = Region::new(
     POSITION_OVERLAY_H,
 );
 
+#[cfg(feature = "x4")]
 const LOADING_W: u16 = SCREEN_W - 2 * MARGIN - 16;
+#[cfg(feature = "x4")]
 const LOADING_H: u16 = 24;
+#[cfg(feature = "x4")]
 pub(super) const LOADING_REGION: Region = Region::new(MARGIN, TEXT_Y, LOADING_W, LOADING_H);
+#[cfg(feature = "picco")]
+pub(super) const LOADING_REGION: Region = Region::new(24, 112, 432, 32);
+
+#[cfg(feature = "x4")]
+const PROGRESS_REGION: Region = Region::new(0, READER_BOTTOM - 5, SCREEN_W, 5);
+#[cfg(feature = "picco")]
+const PROGRESS_REGION: Region = Region::new(0, SCREEN_H - 2, SCREEN_W, 2);
 
 pub const QA_FONT_SIZE: u8 = 1;
+pub(super) const QA_BOOKMARK: u8 = 2;
 pub(super) const QA_PREV_CHAPTER: u8 = 3;
 pub(super) const QA_NEXT_CHAPTER: u8 = 4;
 pub(super) const QA_TOC: u8 = 5;
 
-pub(super) const QA_MAX: usize = 4;
+pub(super) const QA_MAX: usize = 5;
 
 // reader state machine:
 // NeedBookmark -> NeedInit -> NeedOpf -> NeedToc -> NeedCache -> NeedIndex -> NeedPage -> Ready
@@ -143,7 +302,6 @@ pub(super) enum BgCacheState {
     // nothing to do
     Idle,
     CacheChapter,
-    WaitNearbyImage,
     CacheImage,
     WaitImage,
 }
@@ -180,11 +338,15 @@ impl LineSpan {
     }
 
     pub(super) fn style(&self) -> fonts::Style {
-        if self.flags & Self::FLAG_HEADING != 0 {
+        Self::style_from_flags(self.flags)
+    }
+
+    pub(super) fn style_from_flags(flags: u8) -> fonts::Style {
+        if flags & Self::FLAG_HEADING != 0 {
             fonts::Style::Heading
-        } else if self.flags & Self::FLAG_BOLD != 0 {
+        } else if flags & Self::FLAG_BOLD != 0 {
             fonts::Style::Bold
-        } else if self.flags & Self::FLAG_ITALIC != 0 {
+        } else if flags & Self::FLAG_ITALIC != 0 {
             fonts::Style::Italic
         } else {
             fonts::Style::Regular
@@ -198,9 +360,9 @@ impl LineSpan {
 
 // page index, content buffer, and read-ahead state
 pub(super) struct PageState {
-    pub(super) offsets: [u32; MAX_PAGES],
-    pub(super) total_pages: usize,
+    pub(super) offsets: Vec<u32>,
     pub(super) fully_indexed: bool,
+    pub(super) index_limited: bool,
 
     pub(super) page: usize,
     pub(super) buf: [u8; PAGE_BUF],
@@ -216,9 +378,9 @@ pub(super) struct PageState {
 impl PageState {
     pub(super) const fn new() -> Self {
         Self {
-            offsets: [0u32; MAX_PAGES],
-            total_pages: 0,
+            offsets: Vec::new(),
             fully_indexed: false,
+            index_limited: false,
             page: 0,
             buf: [0u8; PAGE_BUF],
             buf_len: 0,
@@ -228,6 +390,47 @@ impl PageState {
             prefetch_len: 0,
             prefetch_page: NO_PREFETCH,
         }
+    }
+
+    #[inline]
+    pub(super) fn clear_prefetch(&mut self) {
+        self.prefetch_page = NO_PREFETCH;
+        self.prefetch_len = 0;
+    }
+
+    #[inline]
+    pub(super) fn total_pages(&self) -> usize {
+        self.offsets.len()
+    }
+
+    #[inline]
+    pub(super) fn page_offset(&self, page: usize) -> u32 {
+        self.offsets.get(page).copied().unwrap_or(0)
+    }
+
+    #[inline]
+    pub(super) fn current_offset(&self) -> u32 {
+        self.page_offset(self.page)
+    }
+
+    pub(super) fn push_offset(&mut self, offset: u32) -> bool {
+        if self.offsets.len() >= MAX_PAGES {
+            self.index_limited = true;
+            log::warn!("reader: page index limited to {} pages", MAX_PAGES);
+            return false;
+        }
+
+        if self.offsets.try_reserve(1).is_err() {
+            self.index_limited = true;
+            log::error!(
+                "reader: page index allocation failed at {} pages",
+                self.offsets.len()
+            );
+            return false;
+        }
+
+        self.offsets.push(offset);
+        true
     }
 }
 
@@ -242,6 +445,9 @@ pub(super) struct EpubState {
 
     pub(super) cache_file: [u8; 12],
     pub(super) cache_dir: [u8; 8],
+    pub(super) source_fingerprint: u32,
+    // end of the last complete chapter in the cache file; 0 = no file yet
+    pub(super) cache_end: u32,
     pub(super) chapter_table: [(u32, u32); cache::MAX_CACHE_CHAPTERS],
     pub(super) chapters_cached: bool,
     pub(super) cache_chapter: u16,
@@ -254,9 +460,8 @@ pub(super) struct EpubState {
     pub(super) img_cache_ch: u16,
     pub(super) img_cache_offset: u32,
     pub(super) img_scan_wrapped: bool,
-    pub(super) skip_large_img: bool,
-    pub(super) img_found_count: u16,
-    pub(super) img_cached_count: u16,
+    pub(super) checked_images: [u32; 32],
+    checked_next: u8,
 
     pub(super) toc: Option<Box<EpubToc>>,
     pub(super) toc_source: Option<TocSource>,
@@ -277,6 +482,8 @@ impl EpubState {
             chapter: 0,
             cache_file: [0u8; 12],
             cache_dir: [0u8; 8],
+            source_fingerprint: 0,
+            cache_end: 0,
             name_hash: 0,
             archive_size: 0,
             chapter_table: [(0u32, 0u32); cache::MAX_CACHE_CHAPTERS],
@@ -289,9 +496,8 @@ impl EpubState {
             img_cache_ch: 0,
             img_cache_offset: 0,
             img_scan_wrapped: false,
-            skip_large_img: false,
-            img_found_count: 0,
-            img_cached_count: 0,
+            checked_images: [0; 32],
+            checked_next: 0,
             toc: None,
             toc_source: None,
             toc_selected: 0,
@@ -316,6 +522,19 @@ impl EpubState {
         } else {
             0
         }
+    }
+
+    #[inline]
+    pub(super) fn chapter_dir(&self, ch: usize) -> &str {
+        let idx = self.spine.items[ch] as usize;
+        let path = self.zip.entry_name(idx);
+        path.rsplit_once('/').map(|(d, _)| d).unwrap_or("")
+    }
+
+    // Remember an image the background scan has dealt with in this session.
+    pub(super) fn mark_img_checked(&mut self, path_hash: u32) {
+        self.checked_images[self.checked_next as usize] = path_hash;
+        self.checked_next = (self.checked_next + 1) % self.checked_images.len() as u8;
     }
 }
 
@@ -343,9 +562,10 @@ pub struct ReaderApp {
     pub(super) goto_last_page: bool,
     pub(super) restore_offset: Option<u32>,
 
-    pub(super) page_img: Option<DecodedImage>,
+    pub(super) page_images: [Option<DecodedImage>; MAX_IMAGES_PER_PAGE],
     pub(super) fullscreen_img: bool,
     pub(super) defer_image_decode: bool,
+    pub(super) image_refresh_pending: bool,
 
     pub(super) fonts: Option<fonts::FontSet>,
     pub(super) font_line_h: u16,
@@ -358,12 +578,21 @@ pub struct ReaderApp {
     pub(super) text_w: u32,      // text content width (SCREEN_W - 2 * text_margin)
     pub(super) text_area_h: u16, // height of text area (SCREEN_H - text_y - bottom_pad)
     pub(super) reading_theme_idx: u8,
+    #[cfg(feature = "picco")]
+    ui_font_idx: u8,
+    #[cfg(feature = "picco")]
+    toc_focused: bool,
+    #[cfg(feature = "picco")]
+    toc_pressed: Option<usize>,
+    #[cfg(feature = "picco")]
+    opening: opening::OpeningFeedback,
 
     // pre-scanned image heights for the current page buffer;
     // populated before wrapping so the pager can reserve the exact
     // number of lines each image needs at its natural aspect ratio
     pub(super) img_heights: [u16; MAX_IMAGES_PER_PAGE],
     pub(super) img_height_count: u8,
+    pub(super) image_sizes: images::ImageSizes,
 
     pub(super) book_font_size_idx: u8,
     pub(super) applied_font_idx: u8,
@@ -371,9 +600,65 @@ pub struct ReaderApp {
     pub(super) chrome_font: Option<&'static BitmapFont>,
     pub(super) qa_buf: [QuickAction; QA_MAX],
     pub(super) qa_count: u8,
+
+    #[cfg(feature = "x4")]
+    pub(super) bat_pct: u8,
+    #[cfg(feature = "picco")]
+    clock_hm: Option<(u8, u8)>,
+    marks: marks::BookMarks,
+    marks_loaded: bool,
+    marks_dirty: bool,
+    #[cfg(feature = "picco")]
+    toc_showing_marks: bool,
+    pub(super) position_dirty: bool,
+    perf_started: Option<Instant>,
+    perf_label: &'static str,
+}
+
+pub(super) struct NameBuf {
+    buf: [u8; 32],
+    len: usize,
+}
+
+impl NameBuf {
+    pub fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+    }
 }
 
 impl ReaderApp {
+    fn text_region(&self) -> Region {
+        Region::new(0, self.text_y, SCREEN_W, self.text_area_h)
+    }
+
+    fn toc_region(&self) -> Region {
+        #[cfg(feature = "picco")]
+        {
+            return Region::new(0, 0, SCREEN_W, SCREEN_H);
+        }
+        #[cfg(feature = "x4")]
+        self.text_region()
+    }
+
+    fn toc_row_height(&self) -> u16 {
+        #[cfg(feature = "x4")]
+        {
+            self.font_line_h
+        }
+        #[cfg(feature = "picco")]
+        {
+            crate::apps::widgets::touch_layout::single_row_height(
+                fonts::body_font(self.ui_font_idx).line_height,
+            )
+        }
+    }
+
+    fn reader_view_region(&self) -> Region {
+        self.text_region()
+            .union(STATUS_REGION)
+            .union(PROGRESS_REGION)
+    }
+
     pub const fn new() -> Self {
         Self {
             filename: [0u8; 32],
@@ -393,9 +678,10 @@ impl ReaderApp {
             goto_last_page: false,
             restore_offset: None,
 
-            page_img: None,
+            page_images: [const { None }; MAX_IMAGES_PER_PAGE],
             fullscreen_img: false,
             defer_image_decode: false,
+            image_refresh_pending: false,
 
             fonts: None,
             font_line_h: LINE_H,
@@ -407,9 +693,18 @@ impl ReaderApp {
             text_w: TEXT_W,
             text_area_h: TEXT_AREA_H,
             reading_theme_idx: 0,
+            #[cfg(feature = "picco")]
+            ui_font_idx: 2,
+            #[cfg(feature = "picco")]
+            toc_focused: false,
+            #[cfg(feature = "picco")]
+            toc_pressed: None,
+            #[cfg(feature = "picco")]
+            opening: opening::OpeningFeedback::new(),
 
             img_heights: [0u16; MAX_IMAGES_PER_PAGE],
             img_height_count: 0,
+            image_sizes: images::ImageSizes::new(),
 
             book_font_size_idx: 0,
             applied_font_idx: 0,
@@ -418,28 +713,315 @@ impl ReaderApp {
 
             qa_buf: [QuickAction::trigger(0, "", ""); QA_MAX],
             qa_count: 0,
+
+            #[cfg(feature = "x4")]
+            bat_pct: 0,
+            #[cfg(feature = "picco")]
+            clock_hm: None,
+            marks: marks::BookMarks::new(),
+            marks_loaded: false,
+            marks_dirty: false,
+            #[cfg(feature = "picco")]
+            toc_showing_marks: false,
+            position_dirty: false,
+            perf_started: None,
+            perf_label: "",
         }
+    }
+
+    fn begin_perf(&mut self, label: &'static str) {
+        self.perf_started = Some(Instant::now());
+        self.perf_label = label;
+    }
+
+    fn finish_perf(&mut self) {
+        if let Some(started) = self.perf_started.take() {
+            log::info!(
+                "perf: {} {}ms",
+                self.perf_label,
+                Instant::now().duration_since(started).as_millis()
+            );
+        }
+        self.perf_label = "";
+    }
+
+    fn clear_perf(&mut self) {
+        self.perf_started = None;
+        self.perf_label = "";
     }
 
     // 0 = XSmall, 1 = Small, 2 = Medium, 3 = Large, 4 = XLarge
     pub fn set_book_font_size(&mut self, idx: u8) {
-        self.book_font_size_idx = idx;
-        self.apply_font_metrics();
-        self.rebuild_quick_actions();
+        self.set_preferred_style(idx, self.reading_theme_idx);
     }
 
     pub fn set_reading_theme(&mut self, idx: u8) {
-        self.reading_theme_idx = idx;
+        self.set_preferred_style(self.book_font_size_idx, idx);
+    }
+
+    pub fn set_preferred_style(&mut self, font: u8, theme: u8) {
+        if self.fonts.is_some()
+            && self.book_font_size_idx == font
+            && self.reading_theme_idx == theme
+        {
+            return;
+        }
+        #[cfg(feature = "picco")]
+        let anchor = (self.filename_len > 0
+            && matches!(
+                self.state,
+                State::Ready | State::ShowToc | State::NeedIndex | State::NeedPage
+            ))
+        .then(|| self.byte_offset());
+        self.book_font_size_idx = font;
+        self.reading_theme_idx = theme;
         self.apply_theme_layout();
         self.apply_font_metrics();
+        self.rebuild_quick_actions();
+        #[cfg(feature = "picco")]
+        if let Some(offset) = anchor {
+            self.reset_paging();
+            self.restore_offset = Some(offset);
+            self.state = if self.is_epub && self.epub.chapters_cached {
+                State::NeedIndex
+            } else {
+                State::NeedPage
+            };
+            self.begin_perf("layout-to-page");
+        }
+    }
+
+    pub fn change_reading_style(&mut self, font: u8, theme: u8, ctx: &mut AppContext) {
+        if self.book_font_size_idx == font && self.reading_theme_idx == theme {
+            return;
+        }
+        self.set_preferred_style(font, theme);
+        if self.filename_len > 0
+            && matches!(
+                self.state,
+                State::Ready | State::ShowToc | State::NeedIndex | State::NeedPage
+            )
+        {
+            ctx.mark_dirty(PAGE_REGION);
+        }
+    }
+
+    fn toc_visible_lines(&self) -> usize {
+        #[cfg(feature = "picco")]
+        {
+            crate::apps::widgets::touch_layout::list_capacity(self.toc_row_height()).max(1)
+        }
+        #[cfg(feature = "x4")]
+        {
+            (self.text_area_h / self.toc_row_height()).max(1) as usize
+        }
+    }
+
+    #[cfg(feature = "picco")]
+    pub fn set_ui_font_size(&mut self, idx: u8) {
+        self.ui_font_idx = idx;
+        if self.state == State::ShowToc {
+            let visible = self.toc_visible_lines();
+            if self.epub.toc_selected >= self.epub.toc_scroll + visible {
+                self.epub.toc_scroll = self.epub.toc_selected + 1 - visible;
+            }
+        }
+    }
+
+    pub fn is_reading(&self) -> bool {
+        self.state == State::Ready
+    }
+
+    #[cfg(feature = "picco")]
+    pub fn is_contents(&self) -> bool {
+        self.state == State::ShowToc
+    }
+
+    pub fn has_contents(&self) -> bool {
+        self.epub.toc.as_ref().is_some_and(|toc| !toc.is_empty()) || !self.marks.is_empty()
+    }
+
+    fn marks_dir_buf(&self) -> [u8; 8] {
+        cache::dir_name_for_hash(cache::fnv1a(&self.filename[..self.filename_len]))
+    }
+
+    fn current_page_range(&self) -> (u16, u32, u32) {
+        let ch = if self.is_epub { self.epub.chapter } else { 0 };
+        let start = self.byte_offset();
+        let end = self
+            .pg
+            .offsets
+            .get(self.pg.page + 1)
+            .copied()
+            .unwrap_or_else(|| start.saturating_add(512));
+        (ch, start, end)
+    }
+
+    pub fn is_current_page_bookmarked(&self) -> bool {
+        let (ch, start, end) = self.current_page_range();
+        self.marks.find_in_range(ch, start, end).is_some()
+    }
+
+    pub fn toggle_page_bookmark(&mut self) -> bool {
+        let (ch, start, end) = self.current_page_range();
+        let mut snippet = StackFmt::<48>::new();
+        for i in 0..self.pg.line_count {
+            let line = &self.pg.lines[i];
+            if !line.is_image() {
+                let raw = &self.pg.buf[line.start as usize..(line.start + line.len) as usize];
+                for &b in raw {
+                    if (0x20..0x7f).contains(&b) && snippet.as_str().len() < 40 {
+                        let _ = snippet.write_char(b as char);
+                    }
+                }
+                if !snippet.as_str().trim().is_empty() {
+                    break;
+                }
+            }
+        }
+        let added = self.marks.toggle(ch, start, end, snippet.as_str());
+        self.marks_dirty = true;
+        added
+    }
+
+    pub fn chapter_controls(&self) -> (bool, bool) {
+        (
+            self.is_epub && self.epub.chapter > 0,
+            self.is_epub && self.epub.chapter as usize + 1 < self.epub.spine.len(),
+        )
+    }
+
+    #[cfg(feature = "picco")]
+    pub fn browse_contents(&mut self, forward: bool, ctx: &mut AppContext) {
+        if self.state != State::ShowToc {
+            return;
+        }
+        let len = self.epub.toc.as_ref().map_or(0, |toc| toc.len());
+        let visible = self.toc_visible_lines();
+        let next = if forward {
+            if self.epub.toc_scroll + visible >= len {
+                return;
+            }
+            self.epub.toc_scroll + visible
+        } else {
+            self.epub.toc_scroll.saturating_sub(visible)
+        };
+        if next != self.epub.toc_scroll {
+            self.epub.toc_scroll = next;
+            self.epub.toc_selected = next;
+            self.toc_focused = false;
+            self.toc_pressed = None;
+            ctx.mark_dirty(self.toc_region());
+        }
+    }
+
+    #[cfg(feature = "picco")]
+    fn draw_touch_contents(&self, strip: &mut StripBuffer) {
+        use crate::apps::widgets::{touch_layout, touch_ui};
+        let has_toc = self.epub.toc.as_ref().is_some_and(|t| !t.is_empty());
+        let show_marks = self.toc_showing_marks || !has_toc;
+        let visible = self.toc_visible_lines();
+        let mut status = StackFmt::<24>::new();
+        if !self.marks.is_empty() && has_toc {
+            if show_marks {
+                let _ = write!(status, "Contents >");
+            } else {
+                let _ = write!(status, "Marks ({})", self.marks.len());
+            }
+        } else if !show_marks
+            && let Some(toc) = self.epub.toc.as_ref()
+            && !toc.is_empty()
+        {
+            let pages = toc.len().div_ceil(visible);
+            if pages > 1 {
+                let _ = write!(status, "p{}/{}", self.epub.toc_scroll / visible + 1, pages);
+            } else {
+                let _ = write!(status, "{}", toc.len());
+            }
+        }
+        touch_ui::header(
+            strip,
+            if show_marks { "Bookmarks" } else { "Contents" },
+            status.as_str(),
+            true,
+            self.ui_font_idx,
+        );
+        let font = fonts::body_font(self.ui_font_idx);
+        if show_marks {
+            for i in 0..visible.min(self.marks.len().saturating_sub(self.epub.toc_scroll)) {
+                let index = self.epub.toc_scroll + i;
+                let Some(mark) = self.marks.get(index) else {
+                    break;
+                };
+                let rect = touch_ui::region(touch_layout::list_row(i, self.toc_row_height()));
+                if !rect.intersects(strip.logical_window()) {
+                    continue;
+                }
+                let fg = touch_ui::press_highlight(strip, rect, self.toc_pressed == Some(i));
+                let mut line = StackFmt::<64>::new();
+                if self.is_epub {
+                    let _ = write!(line, "Ch {}  {}", mark.chapter + 1, mark.snippet_str());
+                } else {
+                    let _ = write!(line, "{}", mark.snippet_str());
+                }
+                touch_ui::text_fg(
+                    strip,
+                    Region::new(36, rect.y, 420, rect.h),
+                    line.as_str(),
+                    font,
+                    Alignment::CenterLeft,
+                    fg,
+                );
+            }
+            return;
+        }
+        let Some(toc) = self.epub.toc.as_ref() else {
+            return;
+        };
+        for i in 0..visible.min(toc.len().saturating_sub(self.epub.toc_scroll)) {
+            let index = self.epub.toc_scroll + i;
+            let entry = &toc.entries[index];
+            let rect = touch_ui::region(touch_layout::list_row(i, self.toc_row_height()));
+            if !rect.intersects(strip.logical_window()) {
+                continue;
+            }
+            let fg = touch_ui::press_highlight(strip, rect, self.toc_pressed == Some(i));
+            if self.toc_focused && index == self.epub.toc_selected {
+                touch_ui::text_fg(
+                    strip,
+                    Region::new(16, rect.y, 16, rect.h),
+                    ">",
+                    font,
+                    Alignment::Center,
+                    fg,
+                );
+            } else if entry.spine_idx != 0xFFFF && entry.spine_idx == self.epub.chapter {
+                touch_ui::text_fg(
+                    strip,
+                    Region::new(16, rect.y, 16, rect.h),
+                    "*",
+                    font,
+                    Alignment::Center,
+                    fg,
+                );
+            }
+            touch_ui::text_fg(
+                strip,
+                Region::new(36, rect.y, 420, rect.h),
+                entry.title_str(),
+                font,
+                Alignment::CenterLeft,
+                fg,
+            );
+        }
     }
 
     fn apply_theme_layout(&mut self) {
-        let theme = crate::kernel::config::reading_theme(self.reading_theme_idx);
+        let theme = settings::reading_theme(self.reading_theme_idx);
         self.text_margin = theme.margin_h;
         self.text_y = TEXT_Y + theme.margin_v;
         self.text_w = (SCREEN_W - 2 * self.text_margin) as u32;
-        self.text_area_h = SCREEN_H.saturating_sub(self.text_y + 4);
+        self.text_area_h = READER_BOTTOM.saturating_sub(self.text_y + 8);
     }
 
     pub fn set_chrome_font(&mut self, font: &'static BitmapFont) {
@@ -447,92 +1029,189 @@ impl ReaderApp {
     }
 
     pub fn has_bg_work(&self) -> bool {
+        #[cfg(feature = "picco")]
+        if self.opening.cover_pending {
+            return true;
+        }
         self.is_epub && self.epub.bg_cache != BgCacheState::Idle
     }
 
-    pub(super) fn cached_chapter_count(&self) -> usize {
+    pub fn cached_chapter_count(&self) -> usize {
         let n = self.epub.spine.len().min(cache::MAX_CACHE_CHAPTERS);
         self.epub.ch_cached[..n].iter().filter(|&&c| c).count()
     }
 
+    fn show_cache_loading(bg: BgCacheState, cached_ch: usize, total_ch: usize) -> bool {
+        matches!(bg, BgCacheState::CacheChapter) && cached_ch < total_ch
+    }
+
     // update the kernel loading indicator with current caching progress.
-    // uses a unified percentage: chapters contribute 0-80%, images 80-100%.
-    fn set_cache_loading(&self, ctx: &mut AppContext) {
+    // keep this intentionally simple: only chapter caching shows a loading
+    // overlay. image caching is background-only and should not look like a
+    // blocking startup phase.
+    fn set_cache_loading(&mut self, ctx: &mut AppContext) {
         let cached_ch = self.cached_chapter_count();
         let total_ch = self.epub.spine.len();
-        let img_found = self.epub.img_found_count as usize;
-        let img_cached = self.epub.img_cached_count as usize;
 
         let mut lbuf = StackFmt::<28>::new();
 
-        let in_chapter_phase = matches!(
-            self.epub.bg_cache,
-            BgCacheState::CacheChapter | BgCacheState::WaitNearbyImage
-        ) && cached_ch < total_ch;
-
-        let pct = if in_chapter_phase {
-            let _ = write!(lbuf, "Caching {}/{}", cached_ch, total_ch);
-            // chapters: 0% to 80%
-            if total_ch > 0 {
-                ((cached_ch * 80) / total_ch).min(80) as u8
-            } else {
-                80
-            }
+        let _ = write!(lbuf, "Caching {}/{}", cached_ch, total_ch);
+        let pct = if total_ch > 0 {
+            ((cached_ch * 80) / total_ch).min(80) as u8
         } else {
-            // image phase: 80% to 100%
-            if img_found > 0 {
-                let _ = write!(lbuf, "Caching images {}/{}", img_cached, img_found);
-                (80 + (img_cached * 20) / img_found).min(100) as u8
-            } else {
-                let _ = write!(lbuf, "Caching images");
-                80
-            }
+            80
         };
 
-        ctx.set_loading(LOADING_REGION, lbuf.as_str(), pct);
+        self.set_loading(ctx, lbuf.as_str(), pct);
+    }
+
+    fn set_loading(&mut self, ctx: &mut AppContext, message: &str, pct: u8) {
+        #[cfg(feature = "picco")]
+        if self.opening.active {
+            let stage = self.opening_stage();
+            let force = !ctx.loading_active();
+            if self.opening.update(stage, pct, force) {
+                let region = self.opening.take_dirty_region();
+                ctx.set_loading(region, stage, pct);
+            }
+            return;
+        }
+        ctx.set_loading(LOADING_REGION, message, pct);
+    }
+
+    fn on_event_toc(&mut self, event: ActionEvent, ctx: &mut AppContext) -> Transition {
+        #[cfg(feature = "picco")]
+        if matches!(
+            event,
+            ActionEvent::Press(Action::Next | Action::Prev)
+                | ActionEvent::Repeat(Action::Next | Action::Prev)
+        ) {
+            self.toc_focused = true;
+        }
+        match event {
+            ActionEvent::Press(Action::Back) => {
+                self.state = State::Ready;
+                self.clear_perf();
+                ctx.mark_dirty(PAGE_REGION);
+            }
+            ActionEvent::Press(Action::Next) | ActionEvent::Repeat(Action::Next) => {
+                let len = self.epub.toc.as_ref().map_or(0, |t| t.len());
+                if len > 0 {
+                    if self.epub.toc_selected + 1 < len {
+                        self.epub.toc_selected += 1;
+                    } else {
+                        self.epub.toc_selected = 0;
+                        self.epub.toc_scroll = 0;
+                    }
+                    let vis = self.toc_visible_lines();
+                    if self.epub.toc_selected >= self.epub.toc_scroll + vis {
+                        self.epub.toc_scroll = self.epub.toc_selected + 1 - vis;
+                    }
+                    ctx.mark_dirty(self.toc_region());
+                }
+            }
+            ActionEvent::Press(Action::Prev) | ActionEvent::Repeat(Action::Prev) => {
+                let len = self.epub.toc.as_ref().map_or(0, |t| t.len());
+                if len > 0 {
+                    if self.epub.toc_selected > 0 {
+                        self.epub.toc_selected -= 1;
+                    } else {
+                        self.epub.toc_selected = len - 1;
+                        let vis = self.toc_visible_lines();
+                        if self.epub.toc_selected >= vis {
+                            self.epub.toc_scroll = self.epub.toc_selected + 1 - vis;
+                        }
+                    }
+                    if self.epub.toc_selected < self.epub.toc_scroll {
+                        self.epub.toc_scroll = self.epub.toc_selected;
+                    }
+                    ctx.mark_dirty(self.toc_region());
+                }
+            }
+            ActionEvent::Press(Action::Select) | ActionEvent::Press(Action::NextJump) => {
+                let Some(toc) = self.epub.toc.as_ref() else {
+                    self.state = State::Ready;
+                    return Transition::None;
+                };
+                if self.epub.toc_selected >= toc.len() {
+                    return Transition::None;
+                }
+                let entry = &toc.entries[self.epub.toc_selected];
+                if entry.spine_idx != 0xFFFF && (entry.spine_idx as usize) < self.epub.spine.len() {
+                    log::info!(
+                        "toc: jumping to \"{}\" -> spine {}",
+                        entry.title_str(),
+                        entry.spine_idx
+                    );
+                    self.epub.chapter = entry.spine_idx;
+                    self.reset_paging();
+                    self.restore_offset = Some(0);
+                    self.goto_last_page = false;
+                    self.state = State::NeedIndex;
+                    self.begin_perf("chapter-jump");
+                    ctx.mark_dirty(self.reader_view_region());
+                } else {
+                    log::warn!(
+                        "toc: entry \"{}\" unresolved (spine_idx=0xFFFF), ignoring",
+                        entry.title_str()
+                    );
+                    #[cfg(feature = "x4")]
+                    {
+                        self.state = State::Ready;
+                        self.clear_perf();
+                        ctx.mark_dirty(self.toc_region());
+                    }
+                }
+            }
+            _ => {}
+        }
+        Transition::None
     }
 
     // transition to error state with consistent handling
     fn enter_error(&mut self, ctx: &mut AppContext, e: Error) {
+        #[cfg(feature = "picco")]
+        self.opening.finish();
         self.error = Some(e);
         self.state = State::Error;
+        self.clear_perf();
         ctx.clear_loading();
+        #[cfg(feature = "picco")]
         ctx.mark_dirty(PAGE_REGION);
+        #[cfg(feature = "x4")]
+        ctx.mark_dirty(LOADING_REGION);
+    }
+
+    // poll one completed background image result.
+    fn poll_image_wait(&mut self, k: &mut KernelHandle<'_>) {
+        match self.epub_recv_image_result(k) {
+            Ok(Some(true)) => {
+                self.epub.bg_cache = BgCacheState::CacheImage;
+                self.image_refresh_pending = true;
+            }
+            Ok(Some(false)) => {
+                self.epub.bg_cache = BgCacheState::CacheImage;
+            }
+            Ok(None) if work_queue::is_idle() => {
+                log::warn!("bg: worker idle with no result, recovering");
+                self.epub.bg_cache = BgCacheState::CacheImage;
+            }
+            Ok(None) => {}
+            Err(e) => {
+                log::warn!("bg: image wait error: {}", e);
+                self.epub.bg_cache = BgCacheState::CacheImage;
+            }
+        }
     }
 
     // run one step of image work queue polling while suspended;
     // chapter caching is async and only runs during active background,
     // so this only handles the sync image recv states
     pub fn bg_work_tick(&mut self, k: &mut KernelHandle<'_>) {
+        #[cfg(feature = "picco")]
+        self.poll_opening_cover(k);
         match self.epub.bg_cache {
-            BgCacheState::WaitNearbyImage => match self.epub_recv_image_result(k) {
-                Ok(Some(_)) => {
-                    if !self.try_dispatch_nearby_image(k) {
-                        self.epub.bg_cache = BgCacheState::CacheChapter;
-                    }
-                }
-                Ok(None) if work_queue::is_idle() => {
-                    log::warn!("bg: worker idle with no result (suspended), recovering");
-                    self.epub.bg_cache = BgCacheState::CacheChapter;
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    log::warn!("bg: nearby image error (suspended): {}", e);
-                    self.epub.bg_cache = BgCacheState::CacheChapter;
-                }
-            },
-            BgCacheState::WaitImage => match self.epub_recv_image_result(k) {
-                Ok(Some(_)) => self.epub.bg_cache = BgCacheState::CacheImage,
-                Ok(None) if work_queue::is_idle() => {
-                    log::warn!("bg: worker idle with no result (suspended), recovering");
-                    self.epub.bg_cache = BgCacheState::CacheImage;
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    log::warn!("bg: image recv error (suspended): {}", e);
-                    self.epub.bg_cache = BgCacheState::CacheImage;
-                }
-            },
+            BgCacheState::WaitImage => self.poll_image_wait(k),
             _ => {}
         }
     }
@@ -548,6 +1227,17 @@ impl ReaderApp {
         );
         n += 1;
 
+        self.qa_buf[n] = QuickAction::trigger(
+            QA_BOOKMARK,
+            "Bookmark",
+            if self.is_current_page_bookmarked() {
+                "Remove"
+            } else {
+                "Save"
+            },
+        );
+        n += 1;
+
         if self.is_epub && self.epub.spine.len() > 1 {
             self.qa_buf[n] = QuickAction::trigger(QA_PREV_CHAPTER, "Prev Ch", "<<<");
             n += 1;
@@ -555,7 +1245,7 @@ impl ReaderApp {
             n += 1;
         }
 
-        if self.is_epub && self.epub.toc.as_ref().map_or(false, |t| !t.is_empty()) {
+        if self.is_epub && self.epub.toc.as_ref().is_some_and(|t| !t.is_empty()) {
             self.qa_buf[n] = QuickAction::trigger(QA_TOC, "Contents", "Open");
             n += 1;
         }
@@ -569,7 +1259,7 @@ impl ReaderApp {
         self.font_ascent = LINE_H;
         self.max_lines = LINES_PER_PAGE as u8;
 
-        let theme = crate::kernel::config::reading_theme(self.reading_theme_idx);
+        let theme = settings::reading_theme(self.reading_theme_idx);
         let spacing_pct = theme.line_spacing_pct;
 
         if fonts::font_data::HAS_REGULAR {
@@ -599,10 +1289,13 @@ impl ReaderApp {
         core::str::from_utf8(&self.filename[..self.filename_len]).unwrap_or("???")
     }
 
-    fn name_copy(&self) -> ([u8; 32], usize) {
+    fn name_copy(&self) -> NameBuf {
         let mut buf = [0u8; 32];
         buf[..self.filename_len].copy_from_slice(&self.filename[..self.filename_len]);
-        (buf, self.filename_len)
+        NameBuf {
+            buf,
+            len: self.filename_len,
+        }
     }
 
     // Session state accessors for RTC persistence
@@ -633,8 +1326,14 @@ impl ReaderApp {
 
     #[inline]
     pub fn byte_offset(&self) -> u32 {
-        if self.pg.page < self.pg.total_pages {
-            self.pg.offsets[self.pg.page]
+        if let Some(offset) = self.restore_offset {
+            offset
+        } else if self.goto_last_page {
+            self.epub
+                .chapter_size(self.epub.chapter as usize)
+                .saturating_sub(1)
+        } else if self.pg.page < self.pg.total_pages() {
+            self.pg.current_offset()
         } else {
             0
         }
@@ -659,11 +1358,9 @@ impl ReaderApp {
         self.filename_len = len;
         self.is_epub = is_epub;
         self.epub.chapter = chapter;
-        self.restore_offset = if byte_offset > 0 {
-            Some(byte_offset)
-        } else {
-            None
-        };
+        // A RTC session is newer than the last SD bookmark, including when
+        // its position is exactly zero.
+        self.restore_offset = Some(byte_offset);
         self.book_font_size_idx = font_size;
 
         log::info!(
@@ -675,16 +1372,23 @@ impl ReaderApp {
     }
 
     pub fn save_position(&self, bm: &mut bookmarks::BookmarkCache) {
-        if self.state == State::Ready {
+        if matches!(self.state, State::Ready | State::ShowToc | State::NeedPage)
+            || self.restore_offset.is_some()
+        {
             bm.save(
                 &self.filename[..self.filename_len],
-                self.pg.offsets[self.pg.page],
+                self.byte_offset(),
                 self.epub.chapter,
             );
         }
     }
 
     fn bookmark_load(&mut self, bm: &bookmarks::BookmarkCache) -> bool {
+        if self.restore_offset.is_some() {
+            log::info!("bookmark: keeping newer RTC resume position");
+            return true;
+        }
+
         if let Some(slot) = bm.find(&self.filename[..self.filename_len]) {
             log::info!(
                 "bookmark: restoring off={} ch={} for {}",
@@ -693,11 +1397,7 @@ impl ReaderApp {
                 slot.filename_str(),
             );
             self.epub.chapter = slot.chapter;
-            self.restore_offset = if slot.byte_offset > 0 {
-                Some(slot.byte_offset)
-            } else {
-                None
-            };
+            self.restore_offset = (slot.byte_offset > 0).then_some(slot.byte_offset);
             true
         } else {
             false
@@ -719,7 +1419,7 @@ impl ReaderApp {
 
             if ch + 1 >= spine_len
                 && self.pg.fully_indexed
-                && self.pg.page + 1 >= self.pg.total_pages
+                && self.pg.page + 1 >= self.pg.total_pages()
             {
                 return 100;
             }
@@ -727,7 +1427,7 @@ impl ReaderApp {
             let in_ch = if self.file_size == 0 {
                 0u64
             } else {
-                let pos = self.pg.offsets[self.pg.page] as u64;
+                let pos = self.pg.current_offset() as u64;
                 let size = self.file_size as u64;
                 ((pos * 100) / size).min(100)
             };
@@ -739,10 +1439,10 @@ impl ReaderApp {
         if self.file_size == 0 {
             return 100;
         }
-        if self.pg.fully_indexed && self.pg.page + 1 >= self.pg.total_pages {
+        if self.pg.fully_indexed && self.pg.page + 1 >= self.pg.total_pages() {
             return 100;
         }
-        let pos = self.pg.offsets[self.pg.page] as u64;
+        let pos = self.pg.current_offset() as u64;
         let size = self.file_size as u64;
         ((pos * 100) / size).min(100) as u8
     }
@@ -793,6 +1493,10 @@ fn draw_chrome_text(
     align: Alignment,
     font: Option<&'static BitmapFont>,
 ) {
+    if !region.intersects(strip.logical_window()) {
+        return;
+    }
+
     region
         .to_rect()
         .into_styled(PrimitiveStyle::with_fill(BinaryColor::Off))
@@ -814,15 +1518,41 @@ fn draw_chrome_text(
 }
 
 impl App<AppId> for ReaderApp {
-    fn on_enter(&mut self, ctx: &mut AppContext, _k: &mut KernelHandle<'_>) {
+    fn on_enter(
+        &mut self,
+        ctx: &mut AppContext,
+        _shared: &mut AppServices,
+        _k: &mut KernelHandle<'_>,
+    ) {
         let msg = ctx.message();
         let len = msg.len().min(32);
+        #[cfg(feature = "picco")]
+        let same_book = self.filename[..self.filename_len].eq_ignore_ascii_case(&msg[..len]);
         self.filename[..len].copy_from_slice(&msg[..len]);
         self.filename_len = len;
 
         let n = self.filename_len.min(self.title.len());
         self.title[..n].copy_from_slice(&self.filename[..n]);
         self.title_len = n as u8;
+        self.marks.clear();
+        self.marks_loaded = false;
+        self.marks_dirty = false;
+        #[cfg(feature = "picco")]
+        {
+            self.toc_showing_marks = false;
+            self.opening.start(same_book);
+            self.epub.meta = EpubMeta::new();
+            if let Some((title, _)) = _shared.library.find_title(&self.filename[..len])
+                && let Ok(title) = core::str::from_utf8(title)
+            {
+                let mut n = title.len().min(self.title.len());
+                while !title.is_char_boundary(n) {
+                    n -= 1;
+                }
+                self.title[..n].copy_from_slice(&title.as_bytes()[..n]);
+                self.title_len = n as u8;
+            }
+        }
 
         // Bump to a new work-queue generation and drain stale work
         // from any previous book (covers the case where on_enter is
@@ -831,7 +1561,8 @@ impl App<AppId> for ReaderApp {
         self.epub.bg_cache = BgCacheState::Idle;
         self.epub.ch_cached = [false; cache::MAX_CACHE_CHAPTERS];
         self.epub.img_scan_wrapped = false;
-        self.epub.skip_large_img = false;
+        self.epub.checked_images = [0; 32];
+        self.image_refresh_pending = false;
 
         self.is_epub = epub::is_epub_filename(self.name());
         self.rebuild_quick_actions();
@@ -845,6 +1576,7 @@ impl App<AppId> for ReaderApp {
         self.defer_image_decode = true;
         self.goto_last_page = false;
         self.restore_offset = None;
+        self.clear_perf();
 
         self.apply_font_metrics();
 
@@ -852,11 +1584,16 @@ impl App<AppId> for ReaderApp {
 
         log::info!("reader: opening {}", self.name());
 
-        ctx.set_loading(LOADING_REGION, "Opening", 0);
+        self.set_loading(ctx, "Opening", 0);
         ctx.mark_dirty(PAGE_REGION);
     }
 
-    fn on_exit(&mut self) {
+    fn on_exit(&mut self, _shared: &mut AppServices) {
+        #[cfg(feature = "picco")]
+        {
+            self.opening.finish();
+            self.opening.cover_pending = false;
+        }
         // Cancel any in-flight background cache work so the worker
         // doesn't write stale results after we switch books.
         if self.is_epub {
@@ -866,12 +1603,13 @@ impl App<AppId> for ReaderApp {
 
         self.pg.line_count = 0;
         self.pg.buf_len = 0;
-        self.pg.prefetch_page = NO_PREFETCH;
-        self.pg.prefetch_len = 0;
+        self.pg.clear_prefetch();
         self.restore_offset = None;
         self.show_position = false;
         self.epub.ch_cache = Vec::new();
-        self.page_img = None;
+        self.page_images = [const { None }; MAX_IMAGES_PER_PAGE];
+        self.image_refresh_pending = false;
+        self.clear_perf();
 
         if self.is_epub {
             self.epub.toc = None;
@@ -879,12 +1617,19 @@ impl App<AppId> for ReaderApp {
         }
     }
 
-    fn on_suspend(&mut self) {
-        // background caching continues while suspended -- the worker
-        // task runs independently and our work_gen stays valid
+    fn on_suspend(&mut self, _shared: &mut AppServices) {
+        // Release optional in-RAM chapter text cache when leaving Reader so
+        // internal DRAM stays clear for Upload/Wi-Fi; paging transparently
+        // reads from the SD cache file on resume.
+        self.epub.ch_cache = Vec::new();
     }
 
-    fn on_resume(&mut self, ctx: &mut AppContext, _k: &mut KernelHandle<'_>) {
+    fn on_resume(
+        &mut self,
+        ctx: &mut AppContext,
+        _shared: &mut AppServices,
+        _k: &mut KernelHandle<'_>,
+    ) {
         // Restore our generation so the worker considers in-flight
         // results current again (another app may have submitted work
         // under a different generation while we were suspended).
@@ -892,96 +1637,152 @@ impl App<AppId> for ReaderApp {
             work_queue::set_active_generation(self.epub.work_gen);
         }
 
-        // re-derive text area geometry from the (possibly changed) theme
-        self.apply_theme_layout();
-
-        let font_changed = self.book_font_size_idx != self.applied_font_idx;
-        self.apply_font_metrics();
-        if font_changed {
-            self.reset_paging();
-            if self.is_epub && self.epub.chapters_cached {
-                self.state = State::NeedIndex;
-            } else {
-                self.state = State::NeedPage;
+        #[cfg(feature = "x4")]
+        {
+            self.apply_theme_layout();
+            let font_changed = self.book_font_size_idx != self.applied_font_idx;
+            self.apply_font_metrics();
+            if font_changed {
+                self.reset_paging();
+                if self.is_epub && self.epub.chapters_cached {
+                    self.state = State::NeedIndex;
+                } else {
+                    self.state = State::NeedPage;
+                }
             }
         }
         ctx.mark_dirty(PAGE_REGION);
     }
 
-    async fn background(&mut self, ctx: &mut AppContext, k: &mut KernelHandle<'_>) {
-        loop {
-            match self.state {
-                State::NeedBookmark => {
-                    self.bookmark_load(k.bookmark_cache());
-
-                    let _ = k.write_app_data(RECENT_FILE, &self.filename[..self.filename_len]);
-
-                    if self.is_epub {
-                        self.epub.zip.clear();
-                        self.epub.meta = EpubMeta::new();
-                        self.epub.spine = EpubSpine::new();
-                        self.epub.chapters_cached = false;
-                        self.goto_last_page = false;
-                        self.state = State::NeedInit;
-                        ctx.set_loading(LOADING_REGION, "Loading", 10);
-                    } else {
-                        self.state = State::NeedPage;
-                        ctx.set_loading(LOADING_REGION, "Loading", 50);
-                    }
-                    continue;
+    async fn background(
+        &mut self,
+        ctx: &mut AppContext,
+        shared: &mut AppServices,
+        k: &mut KernelHandle<'_>,
+    ) {
+        if !self.marks_loaded && self.filename_len > 0 {
+            let dir = self.marks_dir_buf();
+            self.marks.load(k, cache::dir_name_str(&dir));
+            self.marks_loaded = true;
+        }
+        if self.marks_dirty && self.filename_len > 0 {
+            let dir = self.marks_dir_buf();
+            self.marks.save(k, cache::dir_name_str(&dir));
+            self.marks_dirty = false;
+        }
+        #[cfg(feature = "picco")]
+        {
+            self.poll_opening_cover(k);
+            let tz = shared.settings.system_settings().tz_offset;
+            let hm = k.clock_utc().map(|t| t.local_hm(tz));
+            if self.clock_hm != hm {
+                self.clock_hm = hm;
+                if self.state == State::Ready && !self.opening.active {
+                    ctx.mark_dirty_coalesced(STATUS_REGION);
                 }
+            }
+        }
+        #[cfg(feature = "x4")]
+        {
+            self.bat_pct = k.battery().percent().unwrap_or(0);
+        }
 
-                State::NeedInit => {
-                    let (nb, nl) = self.name_copy();
-                    let name = core::str::from_utf8(&nb[..nl]).unwrap_or("");
-                    match self.epub.init_zip(k, name, &mut self.pg.buf) {
-                        Ok(()) => {
-                            self.state = State::NeedOpf;
-                            ctx.set_loading(LOADING_REGION, "Loading", 25);
-                        }
-                        Err(e) => {
-                            log::info!("reader: epub init (zip) failed: {}", e);
-                            self.enter_error(ctx, e);
-                        }
-                    }
+        if self.position_dirty && self.state == State::Ready {
+            self.save_position(&mut shared.bookmarks);
+            self.position_dirty = false;
+        }
+
+        // NeedBookmark always transitions immediately to another state,
+        // so handle it first and fall through to the main match.
+        if self.state == State::NeedBookmark {
+            if let Some((ch, off)) = shared.pending_jump.take() {
+                self.restore_offset = Some(off);
+                if self.is_epub {
+                    self.epub.chapter = ch;
                 }
+            } else {
+                self.bookmark_load(&shared.bookmarks);
+            }
+            if self.restore_offset.is_some() {
+                self.begin_perf("restore-to-book");
+            }
 
-                State::NeedOpf => match self.epub_init_opf(k) {
+            #[cfg(feature = "x4")]
+            let _ = k.write_app_data(RECENT_FILE, &self.filename[..self.filename_len]);
+
+            if self.is_epub {
+                self.epub.zip.clear();
+                self.epub.meta = EpubMeta::new();
+                self.epub.spine = EpubSpine::new();
+                self.epub.chapters_cached = false;
+                self.goto_last_page = false;
+                self.state = State::NeedInit;
+                self.set_loading(ctx, "Loading", 10);
+            } else {
+                self.state = State::NeedPage;
+                self.set_loading(ctx, "Loading", 50);
+            }
+        }
+
+        match self.state {
+            // Caching a chapter takes longer than a refresh and would be cut
+            // off when it ends; start right after instead of losing the work.
+            State::NeedCache if k.display_busy() => {}
+            State::NeedIndex
+                if self.is_epub
+                    && k.display_busy()
+                    && !self.epub.ch_cached[self.epub.chapter as usize] => {}
+
+            State::NeedInit => {
+                let name = self.name_copy();
+                match self.epub.init_zip(k, name.as_str(), &mut self.pg.buf) {
                     Ok(()) => {
-                        // clamp restored chapter to valid spine range
-                        let spine_len = self.epub.spine.len();
-                        if spine_len > 0 && self.epub.chapter as usize >= spine_len {
-                            self.epub.chapter = (spine_len - 1) as u16;
-                        }
-                        self.state = State::NeedToc;
-                        ctx.set_loading(LOADING_REGION, "Loading", 40);
+                        #[cfg(feature = "picco")]
+                        self.opening.set_source(self.epub.source_fingerprint);
+                        self.state = State::NeedOpf;
+                        self.set_loading(ctx, "Loading", 25);
                     }
                     Err(e) => {
-                        log::info!("reader: epub init (opf) failed: {}", e);
+                        log::info!("reader: epub init (zip) failed: {}", e);
                         self.enter_error(ctx, e);
                     }
-                },
+                }
+            }
 
-                State::NeedToc => {
-                    if let Some(source) = self.epub.toc_source.take() {
-                        let (nb, nl) = self.name_copy();
-                        let name = core::str::from_utf8(&nb[..nl]).unwrap_or("");
-                        let toc_idx = source.zip_index();
+            State::NeedOpf => match self.epub_init_opf(shared, k) {
+                Ok(()) => {
+                    // clamp restored chapter to valid spine range
+                    let spine_len = self.epub.spine.len();
+                    if spine_len > 0 && self.epub.chapter as usize >= spine_len {
+                        self.epub.chapter = (spine_len - 1) as u16;
+                    }
+                    self.state = State::NeedToc;
+                    self.set_loading(ctx, "Loading", 40);
+                }
+                Err(e) => {
+                    log::info!("reader: epub init (opf) failed: {}", e);
+                    self.enter_error(ctx, e);
+                }
+            },
 
-                        let mut toc_dir_buf = [0u8; 256];
-                        let toc_dir_len = {
-                            let toc_path = self.epub.zip.entry_name(toc_idx);
-                            let dir = toc_path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
-                            let n = dir.len().min(toc_dir_buf.len());
-                            toc_dir_buf[..n].copy_from_slice(dir.as_bytes());
-                            n
-                        };
-                        let toc_dir =
-                            core::str::from_utf8(&toc_dir_buf[..toc_dir_len]).unwrap_or("");
+            State::NeedToc => {
+                if let Some(source) = self.epub.toc_source.take() {
+                    let name = self.name_copy();
+                    let toc_idx = source.zip_index();
 
-                        match extract_zip_entry(k, name, &self.epub.zip, toc_idx) {
-                            Ok(toc_data) => {
-                                let mut toc = Box::new(EpubToc::new());
+                    let mut toc_dir_buf = [0u8; 256];
+                    let toc_dir_len = {
+                        let toc_path = self.epub.zip.entry_name(toc_idx);
+                        let dir = toc_path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+                        let n = dir.len().min(toc_dir_buf.len());
+                        toc_dir_buf[..n].copy_from_slice(dir.as_bytes());
+                        n
+                    };
+                    let toc_dir = core::str::from_utf8(&toc_dir_buf[..toc_dir_len]).unwrap_or("");
+
+                    match extract_zip_entry(k, name.as_str(), &self.epub.zip, toc_idx) {
+                        Ok(toc_data) => {
+                            if let Some(mut toc) = EpubToc::new_boxed() {
                                 epub::parse_toc(
                                     source,
                                     &toc_data,
@@ -992,84 +1793,96 @@ impl App<AppId> for ReaderApp {
                                 );
                                 log::info!("epub: TOC has {} entries", toc.len());
                                 self.epub.toc = Some(toc);
-                            }
-                            Err(_e) => {
-                                log::warn!("epub: failed to read TOC");
+                            } else {
+                                log::warn!("epub: OOM allocating TOC");
                             }
                         }
+                        Err(_e) => {
+                            log::warn!("epub: failed to read TOC");
+                        }
                     }
-                    self.rebuild_quick_actions();
-                    self.state = State::NeedCache;
-                    ctx.set_loading(LOADING_REGION, "Caching", 55);
+                }
+                self.rebuild_quick_actions();
+                self.state = State::NeedCache;
+                self.set_loading(ctx, "Caching", 55);
+            }
+
+            State::NeedCache => match self.epub.check_cache(k, &mut self.pg.buf) {
+                Ok(true) => {
+                    self.state = State::NeedIndex;
+                    self.set_loading(ctx, "Indexing", 75);
+                }
+                Ok(false) => {
+                    #[cfg(feature = "picco")]
+                    if self.announce_opening_preparation(ctx) {
+                        return;
+                    }
+                    // cache the current chapter; async version yields
+                    // during deflate so the scheduler's select can
+                    // interrupt if the user presses back
+                    let ch = self.epub.chapter as usize;
+                    let epub_name = self.name_copy();
+                    match self
+                        .epub
+                        .cache_chapter_async(k, ch, epub_name.as_str())
+                        .await
+                    {
+                        Ok(()) => {
+                            self.epub.chapters_cached = true;
+                            self.epub.cache_chapter = 0;
+
+                            self.epub.bg_cache = BgCacheState::CacheChapter;
+
+                            self.state = State::NeedIndex;
+                            self.set_loading(ctx, "Indexing", 75);
+                        }
+                        Err(e) => {
+                            log::info!("reader: cache ch{} failed: {}", ch, e);
+                            self.enter_error(ctx, e);
+                        }
+                    }
+                }
+                Err(e) => {
+                    log::info!("reader: cache check failed: {}", e);
+                    self.enter_error(ctx, e);
+                }
+            },
+
+            State::NeedIndex => {
+                // ensure the target chapter is cached before
+                // indexing (it may not be if background caching
+                // hasn't reached it yet)
+                if self.is_epub
+                    && self.epub.chapters_cached
+                    && !self.epub.ch_cached[self.epub.chapter as usize]
+                {
+                    #[cfg(feature = "picco")]
+                    if self.announce_opening_preparation(ctx) {
+                        return;
+                    }
+                    // async version yields during deflate so the
+                    // scheduler's select can interrupt on input
+                    let ch = self.epub.chapter as usize;
+                    let epub_name = self.name_copy();
+                    if let Err(e) = self
+                        .epub
+                        .cache_chapter_async(k, ch, epub_name.as_str())
+                        .await
+                    {
+                        self.enter_error(ctx, e);
+                        // skip indexing on error; bg caching below
+                        // will also short-circuit via the Error state
+                    }
                 }
 
-                State::NeedCache => match self.epub.check_cache(k, &mut self.pg.buf) {
-                    Ok(true) => {
-                        self.state = State::NeedIndex;
-                        ctx.set_loading(LOADING_REGION, "Indexing", 75);
-                    }
-                    Ok(false) => {
-                        // cache the current chapter; async version yields
-                        // during deflate so the scheduler's select can
-                        // interrupt if the user presses back
-                        let ch = self.epub.chapter as usize;
-                        let (nb, nl) = self.name_copy();
-                        let epub_name = core::str::from_utf8(&nb[..nl]).unwrap_or("");
-                        match self.epub.cache_chapter_async(k, ch, epub_name).await {
-                            Ok(()) => {
-                                self.epub.chapters_cached = true;
-                                self.epub.cache_chapter = 0;
-
-                                // eagerly dispatch nearby images to
-                                // the worker so they decode while the
-                                // user reads the first page
-                                if self.try_dispatch_nearby_image(k) {
-                                    self.epub.bg_cache = BgCacheState::WaitNearbyImage;
-                                } else {
-                                    self.epub.bg_cache = BgCacheState::CacheChapter;
-                                }
-
-                                self.state = State::NeedIndex;
-                                ctx.set_loading(LOADING_REGION, "Indexing", 75);
-                            }
-                            Err(e) => {
-                                log::info!("reader: cache ch{} failed: {}", ch, e);
-                                self.enter_error(ctx, e);
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        log::info!("reader: cache check failed: {}", e);
-                        self.enter_error(ctx, e);
-                    }
-                },
-
-                State::NeedIndex => {
-                    // ensure the target chapter is cached before
-                    // indexing (it may not be if background caching
-                    // hasn't reached it yet)
-                    if self.is_epub
-                        && self.epub.chapters_cached
-                        && !self.epub.ch_cached[self.epub.chapter as usize]
-                    {
-                        // async version yields during deflate so the
-                        // scheduler's select can interrupt on input
-                        let ch = self.epub.chapter as usize;
-                        let (nb, nl) = self.name_copy();
-                        let epub_name = core::str::from_utf8(&nb[..nl]).unwrap_or("");
-                        if let Err(e) = self.epub.cache_chapter_async(k, ch, epub_name).await {
-                            self.enter_error(ctx, e);
-                            break;
-                        }
-                    }
-
+                if self.state != State::Error {
                     let want_last = self.goto_last_page;
                     self.goto_last_page = false;
 
                     self.epub_index_chapter();
 
                     if self.is_epub && self.epub.try_cache_chapter(k) {
-                        self.preindex_all_pages();
+                        self.index_from(0);
                     }
 
                     if want_last {
@@ -1077,6 +1890,7 @@ impl App<AppId> for ReaderApp {
                             Ok(()) => {
                                 self.defer_image_decode = false;
                                 self.state = State::Ready;
+                                self.finish_perf();
                                 ctx.clear_loading();
                                 ctx.mark_dirty(PAGE_REGION);
                             }
@@ -1084,54 +1898,78 @@ impl App<AppId> for ReaderApp {
                         }
                     } else {
                         self.state = State::NeedPage;
-                        ctx.set_loading(LOADING_REGION, "Loading page", 90);
+                        self.set_loading(ctx, "Loading page", 90);
                     }
                 }
+            }
 
-                State::NeedPage => {
-                    if let Some(target_off) = self.restore_offset.take() {
-                        self.pg.page = 0;
-                        loop {
-                            match self.load_and_prefetch(k) {
-                                Ok(()) => {}
-                                Err(e) => {
-                                    self.enter_error(ctx, e);
-                                    break;
-                                }
-                            }
-                            if self.pg.page + 1 >= self.pg.total_pages {
+            State::NeedPage => {
+                if let Some(target_off) = self.restore_offset.take() {
+                    self.pg.page = 0;
+                    if self.pg.fully_indexed {
+                        let after = self.pg.offsets.partition_point(|&o| o <= target_off);
+                        self.pg.page = after.saturating_sub(1);
+                    }
+                    while !self.pg.fully_indexed {
+                        match self.load_for_index_only(k) {
+                            Ok(()) => {}
+                            Err(e) => {
+                                self.enter_error(ctx, e);
                                 break;
                             }
-                            if self.pg.offsets[self.pg.page + 1] > target_off {
-                                break;
-                            }
-                            self.pg.page += 1;
                         }
-                        if self.state != State::Error {
-                            self.defer_image_decode = false;
-                            self.state = State::Ready;
-                            ctx.clear_loading();
-                            ctx.mark_dirty(PAGE_REGION);
+                        if self.pg.page + 1 >= self.pg.total_pages() {
+                            break;
                         }
-                    } else {
+                        if self.pg.page_offset(self.pg.page + 1) > target_off {
+                            break;
+                        }
+                        self.pg.page += 1;
+                    }
+                    if self.state != State::Error {
                         match self.load_and_prefetch(k) {
                             Ok(()) => {
                                 self.defer_image_decode = false;
                                 self.state = State::Ready;
+                                self.finish_perf();
                                 ctx.clear_loading();
                                 ctx.mark_dirty(PAGE_REGION);
                             }
-                            Err(e) => {
-                                log::info!("reader: load failed: {}", e);
-                                self.enter_error(ctx, e);
-                            }
+                            Err(e) => self.enter_error(ctx, e),
+                        }
+                    }
+                } else {
+                    match self.load_and_prefetch(k) {
+                        Ok(()) => {
+                            self.defer_image_decode = false;
+                            self.state = State::Ready;
+                            self.finish_perf();
+                            ctx.clear_loading();
+                            ctx.mark_dirty(PAGE_REGION);
+                        }
+                        Err(e) => {
+                            log::info!("reader: load failed: {}", e);
+                            self.enter_error(ctx, e);
                         }
                     }
                 }
-
-                _ => {}
             }
-            break;
+
+            _ => {}
+        }
+
+        #[cfg(feature = "picco")]
+        if self.opening.active {
+            if self.state == State::Ready {
+                let _ = k.write_app_data(RECENT_FILE, &self.filename[..self.filename_len]);
+                self.opening.finish();
+            }
+            // Opening and the first page take priority over adjacent chapters and cover work.
+            return;
+        }
+        #[cfg(feature = "picco")]
+        if self.opening.cover_pending && self.epub.bg_cache == BgCacheState::CacheImage {
+            return;
         }
 
         // background caching; runs whenever the page content is
@@ -1145,97 +1983,54 @@ impl App<AppId> for ReaderApp {
             State::Ready | State::ShowToc | State::NeedIndex | State::NeedPage
         ) && self.epub.bg_cache != BgCacheState::Idle
         {
-            // ensure caching indicator is visible (covers resume
-            // and the transition from initial load to bg caching)
-            if !ctx.loading_active() {
-                self.set_cache_loading(ctx);
-            }
             let prev_count = self.cached_chapter_count();
             let prev_bg = self.epub.bg_cache;
-            let prev_img_found = self.epub.img_found_count;
-            let prev_img_cached = self.epub.img_cached_count;
-            self.bg_cache_step(k).await;
-            if self.epub.bg_cache == BgCacheState::Idle {
-                ctx.clear_loading();
-            } else if self.cached_chapter_count() != prev_count
-                || self.epub.bg_cache != prev_bg
-                || self.epub.img_found_count != prev_img_found
-                || self.epub.img_cached_count != prev_img_cached
+            let total = self.epub.spine.len();
+            #[cfg(feature = "x4")]
+            let show_progress = true;
+            #[cfg(feature = "picco")]
+            let show_progress = !matches!(self.state, State::Ready | State::ShowToc);
+
+            if show_progress
+                && !ctx.loading_active()
+                && Self::show_cache_loading(prev_bg, prev_count, total)
             {
                 self.set_cache_loading(ctx);
+            }
+
+            self.bg_cache_step(k).await;
+
+            if self.image_refresh_pending && self.state == State::Ready {
+                self.image_refresh_pending = false;
+                self.decode_page_images(k);
+                if self.page_images.iter().any(Option::is_some) {
+                    ctx.mark_dirty(PAGE_REGION);
+                }
+            }
+
+            if self.epub.bg_cache == BgCacheState::Idle || !show_progress {
+                ctx.clear_loading();
+            } else {
+                let cached = self.cached_chapter_count();
+                let prev_show = Self::show_cache_loading(prev_bg, prev_count, total);
+                let next_show = Self::show_cache_loading(self.epub.bg_cache, cached, total);
+                if prev_show && !next_show {
+                    ctx.clear_loading();
+                } else if next_show && (cached != prev_count || !prev_show) {
+                    self.set_cache_loading(ctx);
+                }
             }
         }
     }
 
-    fn on_event(&mut self, event: ActionEvent, ctx: &mut AppContext) -> Transition {
+    fn on_event(
+        &mut self,
+        event: ActionEvent,
+        ctx: &mut AppContext,
+        _shared: &mut AppServices,
+    ) -> Transition {
         if self.state == State::ShowToc {
-            match event {
-                ActionEvent::Press(Action::Back) => {
-                    self.state = State::Ready;
-                    ctx.mark_dirty(PAGE_REGION);
-                    return Transition::None;
-                }
-                ActionEvent::Press(Action::Next) | ActionEvent::Repeat(Action::Next) => {
-                    let len = self.epub.toc.as_ref().map_or(0, |t| t.len());
-                    if len > 0 {
-                        if self.epub.toc_selected + 1 < len {
-                            self.epub.toc_selected += 1;
-                        } else {
-                            self.epub.toc_selected = 0;
-                            self.epub.toc_scroll = 0;
-                        }
-                        let vis = (self.text_area_h / self.font_line_h) as usize;
-                        if self.epub.toc_selected >= self.epub.toc_scroll + vis {
-                            self.epub.toc_scroll = self.epub.toc_selected + 1 - vis;
-                        }
-                        ctx.mark_dirty(PAGE_REGION);
-                    }
-                    return Transition::None;
-                }
-                ActionEvent::Press(Action::Prev) | ActionEvent::Repeat(Action::Prev) => {
-                    let len = self.epub.toc.as_ref().map_or(0, |t| t.len());
-                    if len > 0 {
-                        if self.epub.toc_selected > 0 {
-                            self.epub.toc_selected -= 1;
-                        } else {
-                            self.epub.toc_selected = len - 1;
-                            let vis = (self.text_area_h / self.font_line_h) as usize;
-                            if self.epub.toc_selected >= vis {
-                                self.epub.toc_scroll = self.epub.toc_selected + 1 - vis;
-                            }
-                        }
-                        if self.epub.toc_selected < self.epub.toc_scroll {
-                            self.epub.toc_scroll = self.epub.toc_selected;
-                        }
-                        ctx.mark_dirty(PAGE_REGION);
-                    }
-                    return Transition::None;
-                }
-                ActionEvent::Press(Action::Select) | ActionEvent::Press(Action::NextJump) => {
-                    let entry = &self.epub.toc.as_ref().unwrap().entries[self.epub.toc_selected];
-                    if entry.spine_idx != 0xFFFF {
-                        log::info!(
-                            "toc: jumping to \"{}\" -> spine {}",
-                            entry.title_str(),
-                            entry.spine_idx
-                        );
-                        self.epub.chapter = entry.spine_idx;
-                        self.pg.page = 0;
-                        self.goto_last_page = false;
-                        self.state = State::NeedIndex;
-                        ctx.mark_dirty(PAGE_REGION);
-                    } else {
-                        log::warn!(
-                            "toc: entry \"{}\" unresolved (spine_idx=0xFFFF), ignoring",
-                            entry.title_str()
-                        );
-                        self.state = State::Ready;
-                        ctx.mark_dirty(PAGE_REGION);
-                    }
-                    return Transition::None;
-                }
-                _ => return Transition::None,
-            }
+            return self.on_event_toc(event, ctx);
         }
 
         match event {
@@ -1247,6 +2042,12 @@ impl App<AppId> for ReaderApp {
                     self.show_position = true;
                 }
                 if self.page_forward() {
+                    self.begin_perf(if self.state == State::NeedIndex {
+                        "chapter-jump"
+                    } else {
+                        "page-turn"
+                    });
+                    self.position_dirty = true;
                     ctx.mark_dirty(PAGE_REGION);
                 }
                 Transition::None
@@ -1256,6 +2057,12 @@ impl App<AppId> for ReaderApp {
                     self.show_position = true;
                 }
                 if self.page_backward() {
+                    self.begin_perf(if self.state == State::NeedIndex {
+                        "chapter-jump"
+                    } else {
+                        "page-turn"
+                    });
+                    self.position_dirty = true;
                     ctx.mark_dirty(PAGE_REGION);
                 }
                 Transition::None
@@ -1269,29 +2076,28 @@ impl App<AppId> for ReaderApp {
                 Transition::None
             }
 
-            ActionEvent::Press(Action::Next) | ActionEvent::Repeat(Action::Next) => {
-                if self.page_forward() {
-                    ctx.mark_dirty(PAGE_REGION);
-                }
-                Transition::None
-            }
-
-            ActionEvent::Press(Action::Prev) | ActionEvent::Repeat(Action::Prev) => {
-                if self.page_backward() {
-                    ctx.mark_dirty(PAGE_REGION);
-                }
-                Transition::None
-            }
-
-            ActionEvent::Press(Action::NextJump) | ActionEvent::Repeat(Action::NextJump) => {
-                if self.jump_forward() {
-                    ctx.mark_dirty(PAGE_REGION);
-                }
-                Transition::None
-            }
-
-            ActionEvent::Press(Action::PrevJump) | ActionEvent::Repeat(Action::PrevJump) => {
-                if self.jump_backward() {
+            ActionEvent::Press(Action::Next)
+            | ActionEvent::Repeat(Action::Next)
+            | ActionEvent::Press(Action::Prev)
+            | ActionEvent::Repeat(Action::Prev)
+            | ActionEvent::Press(Action::NextJump)
+            | ActionEvent::Repeat(Action::NextJump)
+            | ActionEvent::Press(Action::PrevJump)
+            | ActionEvent::Repeat(Action::PrevJump) => {
+                let moved = match event.action() {
+                    Action::Next => self.page_forward(),
+                    Action::Prev => self.page_backward(),
+                    Action::NextJump => self.jump_forward(),
+                    Action::PrevJump => self.jump_backward(),
+                    _ => false,
+                };
+                if moved {
+                    self.begin_perf(if self.state == State::NeedIndex {
+                        "chapter-jump"
+                    } else {
+                        "page-turn"
+                    });
+                    self.position_dirty = true;
                     ctx.mark_dirty(PAGE_REGION);
                 }
                 Transition::None
@@ -1299,8 +2105,12 @@ impl App<AppId> for ReaderApp {
 
             // LongPress(NextJump): jump to end of current chapter
             ActionEvent::LongPress(Action::NextJump) => {
-                if self.state == State::Ready && self.pg.total_pages > 0 {
-                    self.pg.page = self.pg.total_pages - 1;
+                if self.state == State::Ready && self.pg.total_pages() > 0 {
+                    self.pg.page = self.pg.total_pages() - 1;
+                    self.state = State::NeedPage;
+                    self.begin_perf("chapter-jump");
+                    self.position_dirty = true;
+                    ctx.set_loading(LOADING_REGION, "Loading page", 90);
                     ctx.mark_dirty(PAGE_REGION);
                 }
                 Transition::None
@@ -1310,6 +2120,10 @@ impl App<AppId> for ReaderApp {
             ActionEvent::LongPress(Action::PrevJump) => {
                 if self.state == State::Ready {
                     self.pg.page = 0;
+                    self.state = State::NeedPage;
+                    self.begin_perf("chapter-jump");
+                    self.position_dirty = true;
+                    ctx.set_loading(LOADING_REGION, "Loading page", 90);
                     ctx.mark_dirty(PAGE_REGION);
                 }
                 Transition::None
@@ -1325,39 +2139,69 @@ impl App<AppId> for ReaderApp {
         &self.qa_buf[..self.qa_count as usize]
     }
 
-    fn on_quick_trigger(&mut self, id: u8, ctx: &mut AppContext) {
+    fn on_quick_trigger(&mut self, id: u8, ctx: &mut AppContext, _shared: &mut AppServices) {
         match id {
+            QA_BOOKMARK => {
+                self.toggle_page_bookmark();
+                self.rebuild_quick_actions();
+                ctx.mark_dirty(PAGE_REGION);
+            }
             QA_PREV_CHAPTER => {
                 if self.is_epub && self.epub.chapter > 0 {
                     self.epub.chapter -= 1;
+                    #[cfg(feature = "picco")]
+                    {
+                        self.reset_paging();
+                        self.restore_offset = Some(0);
+                    }
                     self.goto_last_page = false;
                     self.state = State::NeedIndex;
+                    self.begin_perf("chapter-jump");
                 }
             }
             QA_NEXT_CHAPTER => {
                 if self.is_epub && (self.epub.chapter as usize + 1) < self.epub.spine.len() {
                     self.epub.chapter += 1;
+                    #[cfg(feature = "picco")]
+                    {
+                        self.reset_paging();
+                        self.restore_offset = Some(0);
+                    }
                     self.goto_last_page = false;
                     self.state = State::NeedIndex;
+                    self.begin_perf("chapter-jump");
                 }
             }
             QA_TOC => {
-                if self.is_epub && self.epub.toc.as_ref().map_or(false, |t| !t.is_empty()) {
-                    let toc = self.epub.toc.as_ref().unwrap();
-                    log::info!("toc: opening ({} entries)", toc.len());
+                let has_toc = self.is_epub && self.epub.toc.as_ref().is_some_and(|t| !t.is_empty());
+                #[cfg(feature = "picco")]
+                let has_marks = !self.marks.is_empty();
+                #[cfg(feature = "x4")]
+                let has_marks = false;
+                if has_toc || has_marks {
+                    #[cfg(feature = "picco")]
+                    {
+                        self.toc_showing_marks = !has_toc;
+                    }
                     self.epub.toc_selected = 0;
                     self.epub.toc_scroll = 0;
-                    for i in 0..toc.len() {
-                        if toc.entries[i].spine_idx == self.epub.chapter {
-                            self.epub.toc_selected = i;
-                            let vis = (self.text_area_h / self.font_line_h) as usize;
-                            if self.epub.toc_selected >= vis {
-                                self.epub.toc_scroll = self.epub.toc_selected + 1 - vis;
-                            }
-                            break;
+                    if let Some(toc) = self.epub.toc.as_ref()
+                        && let Some(i) = toc.entries[..toc.len()]
+                            .iter()
+                            .position(|e| e.spine_idx == self.epub.chapter)
+                    {
+                        self.epub.toc_selected = i;
+                        let vis = self.toc_visible_lines();
+                        if i >= vis {
+                            self.epub.toc_scroll = i + 1 - vis;
                         }
                     }
                     self.state = State::ShowToc;
+                    #[cfg(feature = "picco")]
+                    {
+                        self.toc_focused = false;
+                    }
+                    self.clear_perf();
                     ctx.mark_dirty(PAGE_REGION);
                 }
             }
@@ -1365,10 +2209,17 @@ impl App<AppId> for ReaderApp {
         }
     }
 
-    fn on_quick_cycle_update(&mut self, id: u8, value: u8, _ctx: &mut AppContext) {
+    fn on_quick_cycle_update(
+        &mut self,
+        id: u8,
+        value: u8,
+        _ctx: &mut AppContext,
+        _shared: &mut AppServices,
+    ) {
         if id == QA_FONT_SIZE {
             self.book_font_size_idx = value;
             self.apply_font_metrics();
+            self.clear_perf();
             if self.state == State::Ready {
                 if self.is_epub && self.epub.chapters_cached {
                     self.state = State::NeedIndex;
@@ -1384,21 +2235,154 @@ impl App<AppId> for ReaderApp {
         Some(PendingSetting::BookFontSize(self.book_font_size_idx))
     }
 
-    fn save_state(&self, bm: &mut bookmarks::BookmarkCache) {
-        self.save_position(bm);
+    fn save_state(&self, shared: &mut AppServices) {
+        self.save_position(&mut shared.bookmarks);
     }
 
     fn has_background_when_suspended(&self) -> bool {
         self.has_bg_work()
     }
 
-    fn background_suspended(&mut self, k: &mut KernelHandle<'_>) {
+    fn background_suspended(&mut self, _shared: &mut AppServices, k: &mut KernelHandle<'_>) {
         self.bg_work_tick(k);
+    }
+
+    #[cfg(feature = "picco")]
+    fn on_touch(
+        &mut self,
+        x: u16,
+        y: u16,
+        ctx: &mut AppContext,
+        shared: &mut AppServices,
+    ) -> Transition {
+        self.clear_touch_press(ctx);
+        if self.state == State::ShowToc {
+            let has_toc = self.epub.toc.as_ref().is_some_and(|t| !t.is_empty());
+            if !self.marks.is_empty() && has_toc && x >= 310 && y < 72 {
+                self.toc_showing_marks = !self.toc_showing_marks;
+                self.epub.toc_scroll = 0;
+                self.epub.toc_selected = 0;
+                ctx.mark_dirty(PAGE_REGION);
+                return Transition::None;
+            }
+            let Some(row) = crate::apps::widgets::touch_layout::list_hit(
+                x,
+                y,
+                self.toc_row_height(),
+                self.toc_visible_lines(),
+            ) else {
+                return Transition::None;
+            };
+            let idx = self.epub.toc_scroll + row;
+            if self.toc_showing_marks || !has_toc {
+                if let Some(mark) = self.marks.get(idx).copied() {
+                    if self.is_epub && mark.chapter != self.epub.chapter {
+                        self.epub.chapter = mark.chapter;
+                        self.epub.ch_cache = Vec::new();
+                    }
+                    self.reset_paging();
+                    self.restore_offset = Some(mark.byte_offset);
+                    self.state = State::NeedIndex;
+                    ctx.mark_dirty(PAGE_REGION);
+                }
+                return Transition::None;
+            }
+            if self.epub.toc.as_ref().is_some_and(|toc| idx < toc.len()) {
+                self.epub.toc_selected = idx;
+                self.toc_focused = false;
+                return self.on_event(ActionEvent::Press(Action::Select), ctx, shared);
+            }
+        }
+        if self.state == State::Ready {
+            use crate::apps::widgets::touch_layout::{self, ReaderTap};
+            match touch_layout::reader_tap(x, y) {
+                ReaderTap::Previous => self.on_event(ActionEvent::Press(Action::Prev), ctx, shared),
+                ReaderTap::Next => self.on_event(ActionEvent::Press(Action::Next), ctx, shared),
+                _ => Transition::None,
+            }
+        } else {
+            Transition::None
+        }
+    }
+
+    #[cfg(feature = "picco")]
+    fn on_touch_press(&mut self, x: u16, y: u16, ctx: &mut AppContext) {
+        if self.state != State::ShowToc {
+            return;
+        }
+        let next = crate::apps::widgets::touch_layout::list_hit(
+            x,
+            y,
+            self.toc_row_height(),
+            self.toc_visible_lines(),
+        )
+        .filter(|&row| {
+            self.epub
+                .toc
+                .as_ref()
+                .is_some_and(|toc| self.epub.toc_scroll + row < toc.len())
+        });
+        if next != self.toc_pressed {
+            self.clear_touch_press(ctx);
+            if let Some(row) = next {
+                self.toc_pressed = Some(row);
+                ctx.mark_dirty(crate::apps::widgets::touch_ui::region(
+                    crate::apps::widgets::touch_layout::list_row(row, self.toc_row_height()),
+                ));
+            }
+        }
+    }
+
+    #[cfg(feature = "picco")]
+    fn clear_touch_press(&mut self, ctx: &mut AppContext) {
+        if let Some(row) = self.toc_pressed.take() {
+            ctx.mark_dirty(crate::apps::widgets::touch_ui::region(
+                crate::apps::widgets::touch_layout::list_row(row, self.toc_row_height()),
+            ));
+        }
     }
 
     fn draw(&self, strip: &mut StripBuffer) {
         let cf = self.chrome_font;
+        let window = strip.logical_window();
 
+        #[cfg(feature = "picco")]
+        {
+            if self.state == State::ShowToc {
+                self.draw_touch_contents(strip);
+                return;
+            }
+            if self.opening.active {
+                self.opening.draw(
+                    strip,
+                    self.display_name(),
+                    self.epub.meta.author_str(),
+                    self.ui_font_idx,
+                );
+                return;
+            }
+            if self.state != State::Ready {
+                crate::apps::widgets::touch_ui::header(
+                    strip,
+                    if self.state == State::Error {
+                        "Reader"
+                    } else {
+                        "Opening"
+                    },
+                    "",
+                    true,
+                    self.ui_font_idx,
+                );
+                crate::apps::widgets::touch_ui::text(
+                    strip,
+                    Region::new(24, 76, 432, 24),
+                    self.display_name(),
+                    fonts::chrome_font(),
+                    Alignment::CenterLeft,
+                );
+            }
+        }
+        #[cfg(feature = "x4")]
         draw_chrome_text(
             strip,
             HEADER_REGION,
@@ -1419,36 +2403,49 @@ impl App<AppId> for ReaderApp {
                         self.epub.chapter + 1,
                         self.epub.spine.len(),
                         self.pg.page + 1,
-                        self.pg.total_pages
+                        self.pg.total_pages()
                     );
                 } else {
                     let _ = write!(
                         sbuf,
-                        "Ch{}/{} p{}",
+                        "Ch{}/{} {}{}",
                         self.epub.chapter + 1,
                         self.epub.spine.len(),
+                        if cfg!(feature = "picco") {
+                            "page "
+                        } else {
+                            "p"
+                        },
                         self.pg.page + 1
                     );
                 }
             } else if self.pg.fully_indexed {
-                let _ = write!(sbuf, "{}/{}", self.pg.page + 1, self.pg.total_pages);
+                let _ = write!(sbuf, "{}/{}", self.pg.page + 1, self.pg.total_pages());
             } else {
-                let _ = write!(sbuf, "p{}", self.pg.page + 1);
+                let _ = write!(
+                    sbuf,
+                    "{}{}",
+                    if cfg!(feature = "picco") {
+                        "Page "
+                    } else {
+                        "p"
+                    },
+                    self.pg.page + 1
+                );
             }
+            #[cfg(feature = "x4")]
             if self.epub.bg_cache != BgCacheState::Idle {
                 let cached = self.cached_chapter_count();
                 let total = self.epub.spine.len();
                 if cached < total {
                     let _ = write!(sbuf, " [{}/{}]", cached, total);
-                } else if self.epub.img_found_count > 0 {
-                    let _ = write!(
-                        sbuf,
-                        " [img {}/{}]",
-                        self.epub.img_cached_count, self.epub.img_found_count,
-                    );
                 } else {
                     let _ = write!(sbuf, " [img]");
                 }
+            }
+            #[cfg(feature = "x4")]
+            if self.bat_pct > 0 {
+                let _ = write!(sbuf, " {}%", self.bat_pct);
             }
             draw_chrome_text(
                 strip,
@@ -1458,11 +2455,24 @@ impl App<AppId> for ReaderApp {
                 cf,
             );
         } else if self.file_size > 0 {
-            let mut sbuf = StackFmt::<24>::new();
+            let mut sbuf = StackFmt::<32>::new();
             if self.pg.fully_indexed {
-                let _ = write!(sbuf, "{}/{}", self.pg.page + 1, self.pg.total_pages);
+                let _ = write!(sbuf, "{}/{}", self.pg.page + 1, self.pg.total_pages());
             } else {
-                let _ = write!(sbuf, "p{}", self.pg.page + 1);
+                let _ = write!(
+                    sbuf,
+                    "{}{}",
+                    if cfg!(feature = "picco") {
+                        "Page "
+                    } else {
+                        "p"
+                    },
+                    self.pg.page + 1
+                );
+            }
+            #[cfg(feature = "x4")]
+            if self.bat_pct > 0 {
+                let _ = write!(sbuf, " {}%", self.bat_pct);
             }
             draw_chrome_text(
                 strip,
@@ -1470,6 +2480,29 @@ impl App<AppId> for ReaderApp {
                 sbuf.as_str(),
                 Alignment::CenterRight,
                 cf,
+            );
+        }
+
+        #[cfg(feature = "picco")]
+        if let Some((h, m)) = self.clock_hm {
+            let mut cbuf = StackFmt::<8>::new();
+            let _ = write!(cbuf, "{:02}:{:02}", h, m);
+            draw_chrome_text(
+                strip,
+                Region::new(STATUS_REGION.x, STATUS_REGION.y, 100, STATUS_REGION.h),
+                cbuf.as_str(),
+                Alignment::CenterLeft,
+                cf,
+            );
+        }
+
+        if self.state == State::Ready && self.is_current_page_bookmarked() {
+            crate::apps::widgets::icons::draw(
+                strip,
+                &crate::apps::widgets::icons::BOOKMARK_FILLED,
+                456,
+                if cfg!(feature = "picco") { 8 } else { 36 },
+                true,
             );
         }
 
@@ -1493,6 +2526,7 @@ impl App<AppId> for ReaderApp {
             return;
         }
 
+        #[cfg(feature = "x4")]
         if self.state == State::ShowToc {
             let toc_ref = self.epub.toc.as_ref().unwrap();
             let toc_len = toc_ref.len();
@@ -1500,14 +2534,21 @@ impl App<AppId> for ReaderApp {
             let ty = self.text_y as i32;
             if self.fonts.is_some() {
                 let font = fonts::body_font(self.book_font_size_idx);
+                #[cfg(feature = "x4")]
                 let line_h = font.line_height as i32;
+                #[cfg(feature = "picco")]
+                let line_h = self.toc_row_height() as i32;
                 let ascent = font.ascent as i32;
-                let vis_max = (self.text_area_h / font.line_height) as usize;
+                let vis_max = (self.text_area_h as i32 / line_h) as usize;
                 let visible = vis_max.min(toc_len.saturating_sub(self.epub.toc_scroll));
                 for i in 0..visible {
                     let idx = self.epub.toc_scroll + i;
                     let entry = &toc_ref.entries[idx];
                     let y_top = ty + i as i32 * line_h;
+                    let line_region = Region::new(0, y_top.max(0) as u16, SCREEN_W, line_h as u16);
+                    if !line_region.intersects(window) {
+                        continue;
+                    }
                     let baseline = y_top + ascent;
                     let selected = idx == self.epub.toc_selected;
 
@@ -1535,12 +2576,21 @@ impl App<AppId> for ReaderApp {
                 }
             } else {
                 let style = MonoTextStyle::new(&FONT_9X18, BinaryColor::On);
-                let vis_max = (self.text_area_h / LINE_H) as usize;
+                #[cfg(feature = "x4")]
+                let row_h = LINE_H;
+                #[cfg(feature = "picco")]
+                let row_h = self.toc_row_height();
+                let vis_max = (self.text_area_h / row_h) as usize;
                 let visible = vis_max.min(toc_len.saturating_sub(self.epub.toc_scroll));
                 for i in 0..visible {
                     let idx = self.epub.toc_scroll + i;
                     let entry = &toc_ref.entries[idx];
-                    let y = ty + i as i32 * LINE_H as i32 + LINE_H as i32;
+                    let y = ty + i as i32 * row_h as i32 + LINE_H as i32;
+                    let line_region =
+                        Region::new(0, (y - LINE_H as i32).max(0) as u16, SCREEN_W, row_h);
+                    if !line_region.intersects(window) {
+                        continue;
+                    }
                     let marker = if idx == self.epub.toc_selected {
                         "> "
                     } else {
@@ -1563,38 +2613,59 @@ impl App<AppId> for ReaderApp {
 
             // fullscreen image: centre in text area, skip normal line layout
             if self.fullscreen_img {
-                if let Some(ref img) = self.page_img {
+                if let Some(ref img) = self.page_images[0] {
                     let img_x = self.text_margin as i32
                         + ((self.text_w as i32 - img.width as i32) / 2).max(0);
                     let img_y = self.text_y as i32
                         + ((self.text_area_h as i32 - img.height as i32) / 2).max(0);
-                    strip.blit_1bpp(
-                        &img.data,
-                        0,
-                        img.width as usize,
-                        img.height as usize,
-                        img.stride,
-                        img_x,
-                        img_y,
-                        true,
+                    let img_region = Region::new(
+                        img_x.max(0) as u16,
+                        img_y.max(0) as u16,
+                        img.width,
+                        img.height,
                     );
+                    if img_region.intersects(window) {
+                        let preserve = strip.is_inverted() && img.width >= 96 && img.height >= 48;
+                        if preserve {
+                            crate::apps::widgets::touch_ui::fill(strip, img_region);
+                        }
+                        strip.blit_1bpp(
+                            &img.data,
+                            0,
+                            img.width as usize,
+                            img.height as usize,
+                            img.stride,
+                            img_x,
+                            img_y,
+                            !preserve,
+                        );
+                    }
                 }
             } else {
-                let mut img_rendered = false;
+                let mut image_index = 0usize;
                 for i in 0..self.pg.line_count {
                     let span = &self.pg.lines[i];
-
+                    let y_top = self.text_y as i32 + i as i32 * line_h;
+                    let line_region = Region::new(
+                        self.text_margin,
+                        y_top.max(0) as u16,
+                        self.text_w as u16,
+                        line_h as u16,
+                    );
                     if span.is_image() {
-                        if span.is_image_origin() && !img_rendered {
-                            let y_top = self.text_y as i32 + i as i32 * line_h;
-                            if let Some(ref img) = self.page_img {
+                        if span.is_image_origin() {
+                            let image = self.page_images.get(image_index).and_then(Option::as_ref);
+                            image_index += 1;
+                            if let Some(img) = image {
                                 let img_x = self.text_margin as i32
                                     + ((self.text_w as i32 - img.width as i32) / 2).max(0);
 
                                 // count reserved image lines for vertical centering
                                 let mut img_line_count = 0i32;
                                 for j in i..self.pg.line_count {
-                                    if self.pg.lines[j].is_image() {
+                                    if self.pg.lines[j].is_image()
+                                        && (j == i || !self.pg.lines[j].is_image_origin())
+                                    {
                                         img_line_count += 1;
                                     } else {
                                         break;
@@ -1612,6 +2683,19 @@ impl App<AppId> for ReaderApp {
                                 // center vertically within reserved lines
                                 let y_offset = ((reserved_h - blit_h as i32) / 2).max(0);
 
+                                let preserve =
+                                    strip.is_inverted() && img.width >= 96 && blit_h >= 48;
+                                if preserve {
+                                    crate::apps::widgets::touch_ui::fill(
+                                        strip,
+                                        Region::new(
+                                            img_x.max(0) as u16,
+                                            (y_top + y_offset).max(0) as u16,
+                                            img.width,
+                                            blit_h as u16,
+                                        ),
+                                    );
+                                }
                                 strip.blit_1bpp(
                                     &img.data,
                                     0,
@@ -1620,9 +2704,8 @@ impl App<AppId> for ReaderApp {
                                     img.stride,
                                     img_x,
                                     y_top + y_offset,
-                                    true,
+                                    !preserve,
                                 );
-                                img_rendered = true;
                             } else {
                                 let baseline = y_top + ascent;
                                 fs.draw_str(
@@ -1634,6 +2717,9 @@ impl App<AppId> for ReaderApp {
                                 );
                             }
                         }
+                        continue;
+                    }
+                    if !line_region.intersects(window) {
                         continue;
                     }
 
@@ -1684,13 +2770,48 @@ impl App<AppId> for ReaderApp {
             let style = MonoTextStyle::new(&FONT_9X18, BinaryColor::On);
             for i in 0..self.pg.line_count {
                 let span = self.pg.lines[i];
+                let y_top = self.text_y as i32 + i as i32 * LINE_H as i32;
+                let line_region = Region::new(
+                    self.text_margin,
+                    y_top.max(0) as u16,
+                    self.text_w as u16,
+                    LINE_H,
+                );
+                if !line_region.intersects(window) {
+                    continue;
+                }
                 let start = span.start as usize;
                 let end = start + span.len as usize;
                 let text = core::str::from_utf8(&self.pg.buf[start..end]).unwrap_or("");
-                let y = self.text_y as i32 + i as i32 * LINE_H as i32 + LINE_H as i32;
+                let y = y_top + LINE_H as i32;
                 Text::new(text, Point::new(self.text_margin as i32, y), style)
                     .draw(strip)
                     .unwrap();
+            }
+        }
+
+        // thin progress bar at the very bottom of the screen
+        let progress_region = PROGRESS_REGION;
+        if self.state == State::Ready && self.file_size > 0 && progress_region.intersects(window) {
+            let bar_y = progress_region.y as i32 + 1;
+            let pct = self.progress_pct();
+            let filled_w = ((pct as u32 * SCREEN_W as u32) / 100) as u16;
+            if filled_w > 0 {
+                Rectangle::new(Point::new(0, bar_y), Size::new(filled_w as u32, 2))
+                    .into_styled(PrimitiveStyle::with_fill(BinaryColor::On))
+                    .draw(strip)
+                    .unwrap();
+            }
+            // chapter tick marks for multi-chapter EPUBs
+            if self.is_epub && self.epub.spine.len() > 1 {
+                let spine_len = self.epub.spine.len() as u32;
+                for ch in 1..spine_len {
+                    let x = ((ch * SCREEN_W as u32) / spine_len) as i32;
+                    Rectangle::new(Point::new(x, bar_y - 1), Size::new(1, 4))
+                        .into_styled(PrimitiveStyle::with_fill(BinaryColor::On))
+                        .draw(strip)
+                        .unwrap();
+                }
             }
         }
 
@@ -1707,7 +2828,7 @@ impl App<AppId> for ReaderApp {
                         self.epub.chapter + 1,
                         self.epub.spine.len(),
                         self.pg.page + 1,
-                        self.pg.total_pages
+                        self.pg.total_pages()
                     );
                 } else {
                     let _ = write!(
@@ -1719,7 +2840,7 @@ impl App<AppId> for ReaderApp {
                     );
                 }
             } else if self.pg.fully_indexed {
-                let _ = write!(pbuf, "Page {}/{}", self.pg.page + 1, self.pg.total_pages);
+                let _ = write!(pbuf, "Page {}/{}", self.pg.page + 1, self.pg.total_pages());
             } else {
                 let _ = write!(
                     pbuf,

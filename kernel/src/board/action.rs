@@ -101,12 +101,17 @@ impl ButtonMapper {
         }
     }
 
-    pub fn map_event(&self, event: Event) -> ActionEvent {
-        match event {
+    pub fn map_event(&self, event: Event) -> Option<ActionEvent> {
+        Some(match event {
             Event::Press(b) => ActionEvent::Press(self.map_button(b)),
             Event::Release(b) => ActionEvent::Release(self.map_button(b)),
             Event::LongPress(b) => ActionEvent::LongPress(self.map_button(b)),
             Event::Repeat(b) => ActionEvent::Repeat(self.map_button(b)),
-        }
+            #[cfg(feature = "picco")]
+            Event::Touch(_)
+            | Event::FrontlightChanged(_)
+            | Event::SwitchChanged(_)
+            | Event::BatteryEmpty => return None,
+        })
     }
 }

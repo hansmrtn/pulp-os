@@ -163,7 +163,24 @@ impl SdStorage {
 
     #[inline]
     pub fn probe_ok(&self) -> bool {
-        self.inner.is_some()
+        let Some(cell) = &self.inner else {
+            return false;
+        };
+
+        // A mounted handle only proves that boot-time mount succeeded.  Read
+        // the root directory on each health check so card removal, bus faults,
+        // and a wedged volume manager become visible to the scheduler.
+        let mut guard = cell.borrow_mut();
+        let root = guard.root;
+        poll_once(async {
+            matches!(
+                guard
+                    .mgr
+                    .find_directory_entry(root, crate::drivers::storage::PULP_DIR)
+                    .await,
+                Ok(_) | Err(embedded_sdmmc::Error::NotFound)
+            )
+        })
     }
 
     #[inline]
