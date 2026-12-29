@@ -140,7 +140,7 @@ impl<'k> KernelHandle<'k> {
         storage::list_root_files(self.sd, buf)
     }
 
-    // _PULP/ direct file ops (settings, bookmarks, titles, v3 book caches)
+    // .pulp-settings/ direct file ops (settings, bookmarks, titles, v3 book caches)
 
     #[inline]
     pub fn read_app_data_start(&mut self, name: &str, buf: &mut [u8]) -> Result<(u32, usize)> {
@@ -182,7 +182,7 @@ impl<'k> KernelHandle<'k> {
         storage::file_size_in_pulp(self.sd, name)
     }
 
-    // _PULP/<subdir>/ file ops (per-book images, covers, marks)
+    // .pulp-settings/<subdir>/ file ops (per-book images, covers, marks)
 
     #[inline]
     pub fn ensure_app_subdir(&mut self, dir: &str) -> Result<()> {

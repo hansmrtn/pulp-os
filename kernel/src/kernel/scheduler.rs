@@ -318,9 +318,10 @@ impl super::Kernel {
     // (e.g. wifi upload); kernel passes hardware resources through
     async fn handle_special_mode<A: AppLayer>(&mut self, app_mgr: &mut A) -> bool {
         let transition = app_mgr
-            .run_special_mode(&mut self.epd, self.strip, &mut self.delay, &self.sd)
+            .run_special_mode(&mut self.epd, self.strip, &mut self.delay, &mut self.sd)
             .await;
 
+        self.sd_ok = self.sd.probe_ok();
         app_mgr.apply_transition(transition, &mut self.handle());
         if app_mgr.take_sleep_request() {
             return true;

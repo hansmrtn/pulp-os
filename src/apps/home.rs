@@ -263,18 +263,33 @@ impl HomeApp {
             && let Ok(name) = core::str::from_utf8(&self.recent_book[..self.recent_book_len])
             && let Ok(size) = k.file_size(name)
         {
-            match crate::apps::covers::load_cached(k, name, size) {
-                crate::apps::covers::CoverCache::Hit(img) => {
-                    self.recent_cover = Some(img);
+            let hash = smol_epub::cache::fnv1a(name.as_bytes());
+            match shared.covers.get_hero(hash, size) {
+                crate::state::cover_cache::CoverLookup::Hit(bmp) => {
+                    self.recent_cover = Some(crate::apps::covers::CoverImage::from_cached(bmp));
                     self.needs_load_cover = false;
                 }
-                crate::apps::covers::CoverCache::NoCover => {
+                crate::state::cover_cache::CoverLookup::NoCover => {
                     self.recent_cover = None;
                     self.needs_load_cover = false;
                 }
-                crate::apps::covers::CoverCache::Missing => {
-                    self.recent_cover = None;
-                    self.needs_load_cover = true;
+                crate::state::cover_cache::CoverLookup::Miss => {
+                    match crate::apps::covers::load_cached(k, name, size) {
+                        crate::apps::covers::CoverCache::Hit(img) => {
+                            shared.covers.put_hero(hash, size, Some(img.to_cached()));
+                            self.recent_cover = Some(img);
+                            self.needs_load_cover = false;
+                        }
+                        crate::apps::covers::CoverCache::NoCover => {
+                            shared.covers.put_hero(hash, size, None);
+                            self.recent_cover = None;
+                            self.needs_load_cover = false;
+                        }
+                        crate::apps::covers::CoverCache::Missing => {
+                            self.recent_cover = None;
+                            self.needs_load_cover = true;
+                        }
+                    }
                 }
             }
         }
@@ -543,7 +558,17 @@ impl App<AppId> for HomeApp {
             if let Ok(name) = core::str::from_utf8(&self.recent_book[..self.recent_book_len])
                 && let Ok(size) = k.file_size(name)
             {
-                self.recent_cover = crate::apps::covers::extract_and_cache(k, name, size);
+                let hash = smol_epub::cache::fnv1a(name.as_bytes());
+                let extracted = crate::apps::covers::extract_and_cache(k, name, size);
+                if let Some(ref img) = extracted {
+                    shared.covers.put_hero(hash, size, Some(img.to_cached()));
+                } else if matches!(
+                    crate::apps::covers::load_cached(k, name, size),
+                    crate::apps::covers::CoverCache::NoCover
+                ) {
+                    shared.covers.put_hero(hash, size, None);
+                }
+                self.recent_cover = extracted;
                 if self.recent_cover.is_some() && self.state == HomeState::Menu {
                     ctx.mark_dirty(self.item_regions[0]);
                 }

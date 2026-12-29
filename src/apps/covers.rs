@@ -1,8 +1,9 @@
 // Persistent book cover thumbnails for Home and Files.
-// Stored as _PULP/<8hex>/COVER8.BIN with an 8-byte header:
+// Stored as .pulp-settings/<8hex>/COVER.BIN with an 8-byte header:
 //   [width_and_bpp: u16 LE (bit 15 = 2bpp), height: u16 LE, file_size: u32 LE]
-// width == 0 && height == 0 records that this EPUB has no usable cover so we
-// do not re-parse its ZIP/OPF on every screen visit.
+// width == 0 && height == 0 records that this EPUB genuinely has no cover so we
+// do not re-parse its ZIP/OPF on every screen visit. Parse/I/O/OOM errors are
+// never cached as NoCover.
 //
 // On boards with native 4-level grayscale (Picco), covers are reconstructed via
 // area-averaging and 4-level quantization into 2bpp so they use the panel's
@@ -28,18 +29,41 @@ pub const HOME_H: u16 = caps::HOME_COVER_H;
 pub const ROW_W: u16 = 44;
 pub const ROW_H: u16 = 56;
 
-const COVER_FILE: &str = "COVER9.BIN";
+const COVER_FILE: &str = "COVER.BIN";
 const HEADER_SIZE: usize = 8;
 const FLAG_2BPP: u16 = 0x8000;
 const MAX_CD_SIZE: usize = caps::COVER_MAX_CD;
 const MAX_COVER_UNCOMP: u32 = caps::COVER_MAX_UNCOMP;
 
+#[derive(Clone)]
 pub struct CoverImage {
     pub width: u16,
     pub height: u16,
     pub stride: usize,
     pub is_2bpp: bool,
     pub data: Vec<u8>,
+}
+
+impl CoverImage {
+    pub fn to_cached(&self) -> crate::state::cover_cache::CachedBitmap {
+        crate::state::cover_cache::CachedBitmap {
+            width: self.width,
+            height: self.height,
+            stride: self.stride,
+            is_2bpp: self.is_2bpp,
+            data: self.data.clone(),
+        }
+    }
+
+    pub fn from_cached(c: &crate::state::cover_cache::CachedBitmap) -> Self {
+        Self {
+            width: c.width,
+            height: c.height,
+            stride: c.stride,
+            is_2bpp: c.is_2bpp,
+            data: c.data.clone(),
+        }
+    }
 }
 
 pub enum CoverCache {
@@ -388,6 +412,12 @@ pub fn delete_cached(k: &mut KernelHandle<'_>, epub_name: &str) {
     let _ = k.delete_app_subdir(dir, COVER_FILE);
 }
 
+enum CoverExtract {
+    Found(CoverImage),
+    Absent,
+    Failed,
+}
+
 pub fn extract_and_cache(
     k: &mut KernelHandle<'_>,
     epub_name: &str,
@@ -399,9 +429,17 @@ pub fn extract_and_cache(
         CoverCache::Missing => {}
     }
 
-    let decoded = extract_cover(k, epub_name, file_size);
-    save_cached(k, epub_name, file_size, decoded.as_ref());
-    decoded
+    match extract_cover(k, epub_name, file_size) {
+        CoverExtract::Found(img) => {
+            save_cached(k, epub_name, file_size, Some(&img));
+            Some(img)
+        }
+        CoverExtract::Absent => {
+            save_cached(k, epub_name, file_size, None);
+            None
+        }
+        CoverExtract::Failed => None,
+    }
 }
 
 fn find_cover_in_zip(zip: &ZipIndex) -> Option<usize> {
@@ -449,7 +487,7 @@ pub(crate) fn open_epub_opf(
     if file_size < 22 {
         return None;
     }
-    k.with_file_cursor(epub_name, |cursor| {
+    match k.with_file_cursor(epub_name, |cursor| {
         let tail_size = (file_size as usize).min(4096);
         let tail_offset = file_size - tail_size as u32;
         let mut tail = Vec::new();
@@ -488,13 +526,19 @@ pub(crate) fn open_epub_opf(
         drop(cd_buf);
 
         let mut opf_path_buf = [0u8; epub::OPF_PATH_CAP];
-        let opf_path_len = if let Some(ci) = zip.find("META-INF/container.xml") {
+        let opf_path_len = if let Some(ci) = zip
+            .find("META-INF/container.xml")
+            .or_else(|| zip.find_icase("META-INF/container.xml"))
+        {
             let container = smol_epub::zip::extract_entry(
                 zip.entry(ci),
                 zip.entry(ci).local_offset,
                 |off, b| cursor.read_at(off, b).map_err(|_| "read"),
             )?;
-            epub::parse_container(&container, &mut opf_path_buf)?
+            match epub::parse_container(&container, &mut opf_path_buf) {
+                Ok(n) => n,
+                Err(_) => epub::find_opf_in_zip(&zip, &mut opf_path_buf)?,
+            }
         } else {
             epub::find_opf_in_zip(&zip, &mut opf_path_buf)?
         };
@@ -519,17 +563,18 @@ pub(crate) fn open_epub_opf(
             opf_dir_buf: opf_path_buf,
             opf_dir_len: dir_len,
         })
-    })
-    .ok()
+    }) {
+        Ok(opened) => Some(opened),
+        Err(e) => {
+            log::warn!("cover: {}: open_epub_opf failed: {}", epub_name, e);
+            None
+        }
+    }
 }
 
-fn extract_cover(k: &mut KernelHandle<'_>, epub_name: &str, file_size: u32) -> Option<CoverImage> {
-    let opened = match open_epub_opf(k, epub_name, file_size) {
-        Some(v) => v,
-        None => {
-            log::warn!("cover: {}: failed to read OPF ({}B)", epub_name, file_size);
-            return None;
-        }
+fn extract_cover(k: &mut KernelHandle<'_>, epub_name: &str, file_size: u32) -> CoverExtract {
+    let Some(opened) = open_epub_opf(k, epub_name, file_size) else {
+        return CoverExtract::Failed;
     };
     let opf_cover = epub::find_cover_image(&opened.opf_data, opened.opf_dir(), &opened.zip)
         .filter(|&i| ImageFormat::from_path(opened.zip.entry_name(i)).is_some());
@@ -538,7 +583,7 @@ fn extract_cover(k: &mut KernelHandle<'_>, epub_name: &str, file_size: u32) -> O
 
     let Some(cover_idx) = opf_cover.or_else(|| find_cover_in_zip(&zip)) else {
         log::info!("cover: {}: no cover image found", epub_name);
-        return None;
+        return CoverExtract::Absent;
     };
 
     let cover_path = zip.entry_name(cover_idx);
@@ -550,7 +595,7 @@ fn extract_cover(k: &mut KernelHandle<'_>, epub_name: &str, file_size: u32) -> O
             cover_path,
             entry.uncomp_size
         );
-        return None;
+        return CoverExtract::Failed;
     }
     log::info!(
         "cover: {}: decoding {} ({}B)",
@@ -570,10 +615,13 @@ fn extract_cover(k: &mut KernelHandle<'_>, epub_name: &str, file_size: u32) -> O
         Ok(img) => img,
         Err(e) => {
             log::warn!("cover: {}: decode failed: {}", epub_name, e);
-            return None;
+            return CoverExtract::Failed;
         }
     };
-    let fitted = convert_decoded(decoded, HOME_W, HOME_H)?;
+    let Some(fitted) = convert_decoded(decoded, HOME_W, HOME_H) else {
+        log::warn!("cover: {}: convert/scale failed", epub_name);
+        return CoverExtract::Failed;
+    };
     log::info!(
         "cover: {}: ready {}x{} ({}bpp) in {}ms",
         epub_name,
@@ -584,7 +632,7 @@ fn extract_cover(k: &mut KernelHandle<'_>, epub_name: &str, file_size: u32) -> O
             .duration_since(started)
             .as_millis(),
     );
-    Some(fitted)
+    CoverExtract::Found(fitted)
 }
 
 pub fn draw_thumb(strip: &mut StripBuffer, slot: Region, image: &CoverImage, pressed: bool) {

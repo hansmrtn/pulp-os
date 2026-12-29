@@ -34,6 +34,12 @@ architecture
     Picco the AW32001 charger driver disables the 160 s watchdog,
     enables charging, and sets a 3.03 V hardware cutoff.
 
+    Settings -> USB Mode exposes the SD card directly as a removable USB
+    Mass Storage drive on Picco (ESP32-S3 USB-OTG, restoring Serial/JTAG
+    and remounting FAT on eject). on X4 (ESP32-C3 lacks USB-OTG), USB
+    Mode runs a CRC-32 framed transfer over USB-Serial paired with
+    tools/pulp-usb.py.
+
 building and flashing
     XTEink X4
         cargo build --release --locked

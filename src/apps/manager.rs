@@ -46,8 +46,8 @@ macro_rules! dispatch_app {
                 let $app = &mut *$mgr.settings;
                 $body
             }
-            AppId::Upload => {
-                unreachable!("Upload handled outside dispatch");
+            AppId::Upload | AppId::UsbMode => {
+                unreachable!("special mode handled outside dispatch");
             }
         }
     };
@@ -69,8 +69,8 @@ macro_rules! dispatch_app {
                 let $app = &*$mgr.settings;
                 $body
             }
-            AppId::Upload => {
-                unreachable!("Upload handled outside dispatch");
+            AppId::Upload | AppId::UsbMode => {
+                unreachable!("special mode handled outside dispatch");
             }
         }
     };
@@ -358,7 +358,7 @@ impl AppManager {
                         self.settings.on_suspend(self.shared);
                     }
                 }
-                AppId::Home | AppId::Upload => {}
+                AppId::Home | AppId::Upload | AppId::UsbMode => {}
             }
         }
 
@@ -841,7 +841,7 @@ impl AppManager {
         if let Some(nav) = self.launcher.apply(transition) {
             log::info!("app: {:?} -> {:?}", nav.from, nav.to);
 
-            if nav.from != AppId::Upload {
+            if !nav.from.is_special_mode() {
                 with_app!(nav.from, self, |app| {
                     app.save_state(self.shared);
                     if nav.suspend {
@@ -867,7 +867,7 @@ impl AppManager {
                 self.opening_from_home = false;
             }
 
-            if nav.to != AppId::Upload {
+            if !nav.to.is_special_mode() {
                 if nav.resume {
                     with_app!(nav.to, self, |app| {
                         app.on_resume(&mut self.launcher.ctx, self.shared, k)
@@ -1089,7 +1089,7 @@ impl AppLayer for AppManager {
             return true;
         }
         let active = self.launcher.active();
-        if active != AppId::Upload && with_app_ref!(active, self, |app| app.has_background_work()) {
+        if !active.is_special_mode() && with_app_ref!(active, self, |app| app.has_background_work()) {
             return true;
         }
         for &id in &[AppId::Home, AppId::Files, AppId::Reader, AppId::Settings] {
@@ -1168,7 +1168,7 @@ impl AppLayer for AppManager {
         if self.settings.has_wifi_sync_request() {
             return true;
         }
-        self.launcher.active() == AppId::Upload
+        self.launcher.active().is_special_mode()
     }
 
     async fn run_special_mode(
@@ -1176,8 +1176,38 @@ impl AppLayer for AppManager {
         epd: &mut Epd,
         strip: &mut StripBuffer,
         delay: &mut Delay,
-        sd: &SdStorage,
+        sd: &mut SdStorage,
     ) -> Transition {
+        if self.launcher.active() == AppId::UsbMode {
+            #[cfg(feature = "picco")]
+            strip.set_antialias(self.shared.settings.system_settings().anti_alias);
+            let exit = crate::apps::usb_mode::run_usb_mode(
+                epd,
+                strip,
+                delay,
+                sd,
+                self.shared.settings.system_settings().ui_font_size_idx,
+                self.shared.settings.system_settings().swap_buttons,
+                #[cfg(feature = "x4")]
+                &*self.bumps,
+            )
+            .await;
+
+            self.shared.library.invalidate();
+            self.shared.covers.clear();
+            #[cfg(feature = "picco")]
+            self.reader.clear_opening_cover();
+            return match exit {
+                crate::apps::upload::UploadExit::Back => Transition::Pop,
+                #[cfg(feature = "picco")]
+                crate::apps::upload::UploadExit::Home => Transition::Home,
+                crate::apps::upload::UploadExit::Sleep => {
+                    self.sleep_requested = true;
+                    Transition::Pop
+                }
+            };
+        }
+
         // Safety: WIFI is not owned by any other driver.  Upload mode
         // runs in isolation (the scheduler exits the main dispatch loop
         // first) and tears down the radio stack before returning.  The
@@ -1225,6 +1255,7 @@ impl AppLayer for AppManager {
         .await;
 
         self.shared.library.invalidate();
+        self.shared.covers.clear();
         #[cfg(feature = "picco")]
         self.reader.clear_opening_cover();
         match transition {

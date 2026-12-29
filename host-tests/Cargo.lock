@@ -70,7 +70,7 @@ dependencies = [
  "embedded-io-async",
  "futures-core",
  "futures-sink",
- "heapless",
+ "heapless 0.8.0",
 ]
 
 [[package]]
@@ -191,6 +191,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "heapless"
+version = "0.9.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "411fdef4df93751117bd9ef8caa0e7f99c65dafec5bd84313eb8e2fdd75e32f2"
+dependencies = [
+ "hash32",
+ "stable_deref_trait",
+]
+
+[[package]]
 name = "libm"
 version = "0.2.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -227,6 +237,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "portable-atomic"
+version = "1.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "05c8b63e8d9609db387f0324918f81d68fe27748f084ef092fb35954d0539a85"
+
+[[package]]
 name = "pulp-host-tests"
 version = "0.1.0"
 dependencies = [
@@ -239,12 +255,13 @@ dependencies = [
  "fontdue",
  "log",
  "smol-epub",
+ "usb-device",
 ]
 
 [[package]]
 name = "smol-epub"
 version = "0.1.0"
-source = "git+https://github.com/hansmrtn/smol-epub?branch=main#1de3423f13eb7324845219c3d399069195dddafe"
+source = "git+https://github.com/hansmrtn/smol-epub?branch=main#4b3f7119325aa4d27a15231b15a575f798a5f664"
 dependencies = [
  "log",
  "miniz_oxide",
@@ -263,4 +280,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d2df906b07856748fa3f6e0ad0cbaa047052d4a7dd609e231c4f72cee8c36f31"
 dependencies = [
  "core_maths",
+]
+
+[[package]]
+name = "usb-device"
+version = "0.3.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "933ddfe67aeea136ba2f65e202de8a5944c3da53639ffc301aabbca2e8b4f06b"
+dependencies = [
+ "heapless 0.9.4",
+ "portable-atomic",
 ]

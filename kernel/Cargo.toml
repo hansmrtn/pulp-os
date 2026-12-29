@@ -11,7 +11,7 @@ repository   = "https://github.com/hansmrtn/pulp-os"
 [features]
 default = ["x4"]
 x4 = ["esp-hal/esp32c3"]
-picco = ["esp-hal/esp32s3", "esp-hal/psram"]
+picco = ["esp-hal/esp32s3", "esp-hal/psram", "dep:usb-device"]
 
 [dependencies]
 esp-hal.workspace             = true
@@ -30,3 +30,4 @@ static_cell.workspace         = true
 nb.workspace                  = true
 log.workspace                 = true
 esp-alloc = { version = "0.9.0", features = ["internal-heap-stats"] }
+usb-device = { version = "0.3", optional = true }

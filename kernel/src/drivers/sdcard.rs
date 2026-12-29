@@ -108,7 +108,7 @@ impl SdStorage {
         matches!(
             inner
                 .mgr
-                .find_directory_entry(inner.root, crate::drivers::storage::PULP_DIR),
+                .find_directory_entry_lfn(inner.root, crate::drivers::storage::PULP_DIR),
             Ok(_) | Err(embedded_sdmmc::Error::NotFound)
         )
     }
@@ -125,5 +125,92 @@ impl SdStorage {
             let _ = inner.mgr.close_dir(inner.root);
             let _ = inner.mgr.close_volume(inner.vol);
         }
+    }
+
+    /// Unmount FAT cleanly and return the raw SD block device for exclusive
+    /// block-level access (e.g. USB Mass Storage mode).
+    pub fn take_card(&mut self) -> Option<SyncSdCard> {
+        let inner = self.inner.take()?;
+        let _ = inner.mgr.close_dir(inner.root);
+        let _ = inner.mgr.close_volume(inner.vol);
+        let (card, _ts) = inner.mgr.free();
+        Some(card)
+    }
+
+    /// Remount FAT on a returned SD card after exclusive block-device use.
+    pub fn remount_card(&mut self, card: SyncSdCard) -> bool {
+        *self = Self::mount(card);
+        self.inner.is_some()
+    }
+}
+
+#[cfg(feature = "picco")]
+pub struct SdBlockStore {
+    card: SyncSdCard,
+    scratch: alloc::boxed::Box<[embedded_sdmmc::Block; crate::drivers::usb_msc::CACHE_SECTORS]>,
+}
+
+#[cfg(feature = "picco")]
+impl SdBlockStore {
+    pub fn new(card: SyncSdCard) -> Self {
+        Self {
+            card,
+            scratch: alloc::boxed::Box::new(core::array::from_fn(|_| embedded_sdmmc::Block::new())),
+        }
+    }
+
+    pub fn into_card(self) -> SyncSdCard {
+        self.card
+    }
+}
+
+#[cfg(feature = "picco")]
+impl crate::drivers::usb_msc::BlockStore for SdBlockStore {
+    fn num_blocks(&mut self) -> Result<u32, crate::drivers::usb_msc::BlockError> {
+        use embedded_sdmmc::BlockDevice;
+        self.card
+            .num_blocks()
+            .map(|c| c.0)
+            .map_err(|_| crate::drivers::usb_msc::BlockError)
+    }
+
+    fn read_blocks(
+        &mut self,
+        lba: u32,
+        buf: &mut [u8],
+    ) -> Result<(), crate::drivers::usb_msc::BlockError> {
+        use crate::drivers::usb_msc::{BlockError, CACHE_SECTORS, SECTOR_SIZE};
+        use embedded_sdmmc::{BlockDevice, BlockIdx};
+        let count = buf.len() / SECTOR_SIZE;
+        if count == 0 || count > CACHE_SECTORS || !buf.len().is_multiple_of(SECTOR_SIZE) {
+            return Err(BlockError);
+        }
+        let slice = &mut self.scratch[..count];
+        self.card
+            .read(slice, BlockIdx(lba))
+            .map_err(|_| BlockError)?;
+        for (i, blk) in slice.iter().enumerate() {
+            buf[i * SECTOR_SIZE..(i + 1) * SECTOR_SIZE].copy_from_slice(&blk.contents);
+        }
+        Ok(())
+    }
+
+    fn write_blocks(
+        &mut self,
+        lba: u32,
+        buf: &[u8],
+    ) -> Result<(), crate::drivers::usb_msc::BlockError> {
+        use crate::drivers::usb_msc::{BlockError, CACHE_SECTORS, SECTOR_SIZE};
+        use embedded_sdmmc::{BlockDevice, BlockIdx};
+        let count = buf.len() / SECTOR_SIZE;
+        if count == 0 || count > CACHE_SECTORS || !buf.len().is_multiple_of(SECTOR_SIZE) {
+            return Err(BlockError);
+        }
+        let slice = &mut self.scratch[..count];
+        for (i, blk) in slice.iter_mut().enumerate() {
+            blk.contents
+                .copy_from_slice(&buf[i * SECTOR_SIZE..(i + 1) * SECTOR_SIZE]);
+        }
+        self.card.write(slice, BlockIdx(lba)).map_err(|_| BlockError)
     }
 }

@@ -7,7 +7,7 @@ use embedded_sdmmc::{Mode, RawDirectory, RawFile};
 use crate::drivers::sdcard::{SdStorage, SdStorageInner};
 use crate::error::{Error, ErrorKind, Result};
 
-pub const PULP_DIR: &str = "_PULP";
+pub const PULP_DIR: &str = ".pulp-settings";
 pub const TITLE_CAP: usize = 64;
 
 pub struct FileCursor<'a> {
@@ -186,7 +186,7 @@ fn with_dir<T>(
     let inner = inner(sd)?;
     let dir = inner
         .mgr
-        .open_dir(inner.root, dirname)
+        .open_dir_lfn(inner.root, dirname)
         .map_err(|_| Error::new(ErrorKind::OpenDir, "with_dir"))?;
     let res = f(inner, dir);
     let _ = inner.mgr.close_dir(dir);
@@ -357,7 +357,7 @@ pub fn open_file_cursor_in_pulp<'a>(sd: &'a SdStorage, name: &str) -> Result<Fil
     let inner = inner(sd)?;
     let dir = inner
         .mgr
-        .open_dir(inner.root, PULP_DIR)
+        .open_dir_lfn(inner.root, PULP_DIR)
         .map_err(|_| Error::new(ErrorKind::OpenDir, "open_pulp_cursor"))?;
     open_cursor_in(inner, dir, Some(dir), name, "open_pulp_cursor")
 }
@@ -589,11 +589,11 @@ pub fn list_root_files(sd: &SdStorage, buf: &mut [DirEntry]) -> Result<usize> {
 
 pub fn ensure_pulp_dir(sd: &SdStorage) -> Result<()> {
     let inner = inner(sd)?;
-    if let Ok(dir) = inner.mgr.open_dir(inner.root, PULP_DIR) {
+    if let Ok(dir) = inner.mgr.open_dir_lfn(inner.root, PULP_DIR) {
         let _ = inner.mgr.close_dir(dir);
         return Ok(());
     }
-    match inner.mgr.make_dir_in_dir(inner.root, PULP_DIR) {
+    match inner.mgr.make_dir_lfn_in_dir(inner.root, PULP_DIR, true) {
         Ok(()) | Err(embedded_sdmmc::Error::DirAlreadyExists) => Ok(()),
         Err(_) => Err(Error::new(ErrorKind::WriteFailed, "ensure_pulp_dir")),
     }

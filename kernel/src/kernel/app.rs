@@ -566,7 +566,7 @@ pub trait AppLayer {
         _epd: &mut Epd,
         _strip: &mut StripBuffer,
         _delay: &mut Delay,
-        _sd: &SdStorage,
+        _sd: &mut SdStorage,
     ) -> Transition<Self::Id> {
         Transition::Pop
     }

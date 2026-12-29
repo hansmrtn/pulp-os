@@ -13,7 +13,6 @@ use crate::fonts;
 use crate::kernel::KernelHandle;
 use crate::state::AppServices;
 use crate::ui::{CONTENT_TOP, FULL_CONTENT_W, LARGE_MARGIN, Region};
-#[cfg(feature = "picco")]
 use smol_epub::cache;
 use smol_epub::epub::{self, EpubMeta, EpubSpine};
 
@@ -152,26 +151,40 @@ impl FilesApp {
         }
     }
 
-    fn load_page(&mut self, entries: &[DirEntry], total: usize) {
+    fn load_page(
+        &mut self,
+        entries: &[DirEntry],
+        total: usize,
+        covers: &mut crate::state::cover_cache::CoverRingCache,
+    ) {
         let n = entries.len().min(self.page_size);
+        let mut first_missing = n;
         for (i, entry) in entries[..n].iter().enumerate() {
-            if i >= self.count
-                || self.entries[i].name_len != entry.name_len
-                || self.entries[i].name[..self.entries[i].name_len as usize]
-                    != entry.name[..entry.name_len as usize]
-            {
+            let name = entry.name_str();
+            if !crate::apps::covers::is_epub(name) {
                 self.covers[i] = None;
-                if i < self.cover_scan_idx {
-                    self.cover_scan_idx = i;
+                continue;
+            }
+            let hash = cache::fnv1a(name.as_bytes());
+            match covers.get_thumb(hash, entry.size) {
+                crate::state::cover_cache::CoverLookup::Hit(bmp) => {
+                    self.covers[i] = Some(crate::apps::covers::CoverImage::from_cached(bmp));
+                }
+                crate::state::cover_cache::CoverLookup::NoCover => {
+                    self.covers[i] = None;
+                }
+                crate::state::cover_cache::CoverLookup::Miss => {
+                    self.covers[i] = None;
+                    if i < first_missing {
+                        first_missing = i;
+                    }
                 }
             }
         }
         for slot in &mut self.covers[n..MAX_PAGE_SIZE] {
             *slot = None;
         }
-        if self.cover_scan_idx > n {
-            self.cover_scan_idx = n;
-        }
+        self.cover_scan_idx = first_missing;
         self.entries[..n].clone_from_slice(&entries[..n]);
         self.count = n;
         self.total = total;
@@ -339,13 +352,11 @@ impl App<AppId> for FilesApp {
         &mut self,
         ctx: &mut AppContext,
         shared: &mut AppServices,
-        _k: &mut KernelHandle<'_>,
+        k: &mut KernelHandle<'_>,
     ) {
         self.scroll = 0;
         self.selected = 0;
-        self.needs_load = true;
-        self.stale_cache = true;
-        shared.library.invalidate();
+        self.stale_cache = false;
         self.error = None;
         self.title_scan_idx = 0;
         self.title_scanning = true;
@@ -353,6 +364,18 @@ impl App<AppId> for FilesApp {
         self.pressed = None;
         self.covers = [const { None }; MAX_PAGE_SIZE];
         self.cover_scan_idx = 0;
+
+        // Populate page + cached RAM cover thumbnails before frame 1 draws so
+        // revisiting Files renders immediately with zero blank frame or spinners.
+        let mut buf = [DirEntry::EMPTY; MAX_PAGE_SIZE];
+        match shared
+            .library
+            .page(k, self.scroll, &mut buf[..self.page_size])
+        {
+            Ok(page) => self.load_page(&buf[..page.count], page.total, &mut shared.covers),
+            Err(e) => self.load_failed(e),
+        }
+
         ctx.mark_dirty(Region::new(
             0,
             CONTENT_TOP,
@@ -404,9 +427,11 @@ impl App<AppId> for FilesApp {
                 match k.delete_file(name) {
                     Ok(()) => {
                         log::info!("files: deleted {}", name);
-                        let cf = cache::cache_filename(cache::fnv1a(name.as_bytes()));
+                        let hash = cache::fnv1a(name.as_bytes());
+                        let cf = cache::cache_filename(hash);
                         let _ = k.delete_cache(cache::cache_filename_str(&cf));
                         crate::apps::covers::delete_cached(k, name);
+                        shared.covers.evict(hash);
                         shared.bookmarks.remove(&nb[..nl]);
                         let mut recent = [0u8; 32];
                         if let Ok((_, n)) =
@@ -447,6 +472,7 @@ impl App<AppId> for FilesApp {
                     Err(e) => log::warn!("files: cache delete failed: {}", e),
                 }
                 crate::apps::covers::delete_cached(k, name);
+                shared.covers.evict(hash);
                 self.covers[self.selected] = None;
                 self.cover_scan_idx = self.cover_scan_idx.min(self.selected);
                 ctx.mark_dirty(self.row_region(self.selected));
@@ -466,7 +492,7 @@ impl App<AppId> for FilesApp {
                 .page(k, self.scroll, &mut buf[..self.page_size])
             {
                 Ok(page) => {
-                    self.load_page(&buf[..page.count], page.total);
+                    self.load_page(&buf[..page.count], page.total, &mut shared.covers);
                 }
                 Err(e) => {
                     log::info!("SD load failed: {}", e);
@@ -488,7 +514,6 @@ impl App<AppId> for FilesApp {
         if self.cover_scan_idx < self.count {
             let idx = self.cover_scan_idx;
             self.cover_scan_idx += 1;
-            self.spinner = self.spinner.wrapping_add(1);
             if self.covers[idx].is_none() {
                 let mut nb = [0u8; 13];
                 let nl = self.entries[idx].name_len as usize;
@@ -500,14 +525,33 @@ impl App<AppId> for FilesApp {
                     } else {
                         k.file_size(name).unwrap_or(0)
                     };
-                    if let Some(img) = crate::apps::covers::extract_and_cache(k, name, size)
-                        && let Some(thumb) = crate::apps::covers::scale_cover(
+                    let hash = cache::fnv1a(name.as_bytes());
+                    match shared.covers.get_thumb(hash, size) {
+                        crate::state::cover_cache::CoverLookup::Hit(bmp) => {
+                            self.covers[idx] =
+                                Some(crate::apps::covers::CoverImage::from_cached(bmp));
+                            return;
+                        }
+                        crate::state::cover_cache::CoverLookup::NoCover => return,
+                        crate::state::cover_cache::CoverLookup::Miss => {}
+                    }
+                    self.spinner = self.spinner.wrapping_add(1);
+                    if let Some(img) = crate::apps::covers::extract_and_cache(k, name, size) {
+                        shared.covers.put_hero(hash, size, Some(img.to_cached()));
+                        if let Some(thumb) = crate::apps::covers::scale_cover(
                             &img,
                             crate::apps::covers::ROW_W,
                             crate::apps::covers::ROW_H,
-                        )
-                    {
-                        self.covers[idx] = Some(thumb);
+                        ) {
+                            shared.covers.put_thumb(hash, size, Some(thumb.to_cached()));
+                            self.covers[idx] = Some(thumb);
+                        }
+                    } else if matches!(
+                        crate::apps::covers::load_cached(k, name, size),
+                        crate::apps::covers::CoverCache::NoCover
+                    ) {
+                        shared.covers.put_thumb(hash, size, None);
+                        shared.covers.put_hero(hash, size, None);
                     }
                     // Refresh this row (replaces its spinner placeholder with cover or clears it)
                     // and the header spinner.

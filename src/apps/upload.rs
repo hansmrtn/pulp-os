@@ -165,7 +165,7 @@ pub(super) async fn run_upload_mode(
             &[
                 "No WiFi credentials!",
                 "Set wifi_ssid in",
-                "_PULP/SETTINGS.TXT",
+                ".pulp-settings/SETTINGS.TXT",
             ],
         )
         .await;
@@ -756,7 +756,11 @@ async fn handle_upload(
     Ok((file_name_buf, file_name_len))
 }
 
-fn finalize_upload(sd: &SdStorage, temp_name: &str, final_name: &str) -> Result<(), &'static str> {
+pub(super) fn finalize_upload(
+    sd: &SdStorage,
+    temp_name: &str,
+    final_name: &str,
+) -> Result<(), &'static str> {
     let had_existing = storage::file_size(sd, final_name).is_ok();
 
     if had_existing {
@@ -894,7 +898,7 @@ fn extract_filename(headers: &[u8]) -> Option<&[u8]> {
     Some(&rest[..end])
 }
 
-fn sanitize_83(raw: &[u8]) -> ([u8; 13], u8) {
+pub(super) fn sanitize_83(raw: &[u8]) -> ([u8; 13], u8) {
     let name = match raw.iter().rposition(|&b| b == b'/' || b == b'\\') {
         Some(p) => &raw[p + 1..],
         None => raw,

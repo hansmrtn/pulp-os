@@ -82,8 +82,22 @@ impl EpubState {
         let tail_size = (epub_size as usize).min(EOCD_TAIL);
         let tail_offset = epub_size - tail_size as u32;
         let n = k.read_chunk(name, tail_offset, &mut scratch[..tail_size])?;
-        let (cd_offset, cd_size) = ZipIndex::parse_eocd(&scratch[..n], epub_size)
-            .map_err(|_| Error::new(ErrorKind::ParseFailed, "epub_init_zip: EOCD"))?;
+        let (cd_offset, cd_size) = match ZipIndex::parse_eocd(&scratch[..n], epub_size) {
+            Ok(v) => v,
+            Err(first_err) if (epub_size as usize) > tail_size && scratch.len() > tail_size => {
+                // Retry with up to 4 KB tail for EPUBs with long ZIP comments.
+                let wide = (epub_size as usize).min(scratch.len()).min(4096);
+                let wn = k.read_chunk(name, epub_size - wide as u32, &mut scratch[..wide])?;
+                ZipIndex::parse_eocd(&scratch[..wn], epub_size).map_err(|msg| {
+                    log::warn!("epub: EOCD parse failed ({} / {})", first_err, msg);
+                    Error::new(ErrorKind::ParseFailed, msg)
+                })?
+            }
+            Err(msg) => {
+                log::warn!("epub: EOCD parse failed: {}", msg);
+                return Err(Error::new(ErrorKind::ParseFailed, msg));
+            }
+        };
 
         log::info!(
             "epub: CD at offset {} size {} ({} file bytes)",
@@ -120,9 +134,10 @@ impl EpubState {
                 "epub_init_zip: index admission",
             ));
         }
-        self.zip
-            .parse_central_directory(&cd_buf)
-            .map_err(|_| Error::new(ErrorKind::ParseFailed, "epub_init_zip: CD parse"))?;
+        self.zip.parse_central_directory(&cd_buf).map_err(|msg| {
+            log::warn!("epub: CD parse failed: {}", msg);
+            Error::new(ErrorKind::ParseFailed, msg)
+        })?;
         drop(cd_buf);
 
         log::info!("epub: {} entries in ZIP", self.zip.count());

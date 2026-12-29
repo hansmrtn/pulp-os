@@ -1,4 +1,5 @@
 pub mod bookmarks;
+pub mod cover_cache;
 pub mod library;
 pub mod session;
 pub mod settings;
@@ -9,6 +10,7 @@ pub struct AppServices {
     pub settings: settings::SettingsStore,
     pub bookmarks: bookmarks::BookmarkCache,
     pub library: library::LibraryIndex,
+    pub covers: cover_cache::CoverRingCache,
     pub pending_jump: Option<(u16, u32)>,
 }
 
@@ -24,6 +26,7 @@ impl AppServices {
             settings: settings::SettingsStore::new(),
             bookmarks: bookmarks::BookmarkCache::new(),
             library: library::LibraryIndex::new(),
+            covers: cover_cache::CoverRingCache::new(),
             pending_jump: None,
         }
     }

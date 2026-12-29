@@ -553,7 +553,7 @@ dependencies = [
 [[package]]
 name = "embedded-sdmmc"
 version = "0.9.0"
-source = "git+https://github.com/hansmrtn/embedded-sdmmc-rs?rev=0bf12548d1144b0e2b06b290acde3e4bb46cd91b#0bf12548d1144b0e2b06b290acde3e4bb46cd91b"
+source = "git+https://github.com/hansmrtn/embedded-sdmmc-rs?rev=e50d1954eb5b9fd9ff9b5966fef37a383167d6dd#e50d1954eb5b9fd9ff9b5966fef37a383167d6dd"
 dependencies = [
  "arbitrary-int",
  "bitbybit",
@@ -1353,6 +1353,7 @@ dependencies = [
  "log",
  "nb 1.1.0",
  "static_cell",
+ "usb-device",
 ]
 
 [[package]]
@@ -1378,6 +1379,7 @@ dependencies = [
  "pulp-kernel",
  "smol-epub",
  "static_cell",
+ "usb-device",
 ]
 
 [[package]]
@@ -1543,7 +1545,7 @@ dependencies = [
 [[package]]
 name = "smol-epub"
 version = "0.1.0"
-source = "git+https://github.com/hansmrtn/smol-epub?branch=main#1de3423f13eb7324845219c3d399069195dddafe"
+source = "git+https://github.com/hansmrtn/smol-epub?branch=main#4b3f7119325aa4d27a15231b15a575f798a5f664"
 dependencies = [
  "log",
  "miniz_oxide",

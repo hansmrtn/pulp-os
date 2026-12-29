@@ -21,3 +21,7 @@ pub mod storage;
 pub mod strip;
 #[cfg(feature = "picco")]
 pub mod touch;
+#[cfg(feature = "picco")]
+pub mod usb_msc;
+#[cfg(feature = "x4")]
+pub mod usb_serial_proto;

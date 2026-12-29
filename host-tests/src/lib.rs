@@ -79,6 +79,14 @@ pub mod drivers {
     pub mod touch {
         include!("../../kernel/src/drivers/touch.rs");
     }
+    #[cfg(feature = "picco")]
+    pub mod usb_msc {
+        include!("../../kernel/src/drivers/usb_msc.rs");
+    }
+    #[cfg(feature = "x4")]
+    pub mod usb_serial_proto {
+        include!("../../kernel/src/drivers/usb_serial_proto.rs");
+    }
 }
 
 pub mod kernel {
@@ -128,6 +136,9 @@ pub mod kernel {
 pub mod fonts;
 
 pub mod state {
+    pub mod cover_cache {
+        include!("../../src/state/cover_cache.rs");
+    }
     pub mod settings {
         include!("../../src/state/settings.rs");
     }

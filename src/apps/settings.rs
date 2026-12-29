@@ -44,6 +44,7 @@ enum SettingId {
     Timezone,
     Wifi,
     Upload,
+    UsbMode,
     RefreshBooks,
 }
 
@@ -61,6 +62,7 @@ const ITEMS: &[SettingId] = &[
     SettingId::Timezone,
     SettingId::Wifi,
     SettingId::Upload,
+    SettingId::UsbMode,
     SettingId::RefreshBooks,
 ];
 
@@ -76,6 +78,7 @@ const ITEMS: &[SettingId] = &[
     SettingId::Timezone,
     SettingId::Wifi,
     SettingId::Upload,
+    SettingId::UsbMode,
     SettingId::RefreshBooks,
 ];
 
@@ -96,6 +99,7 @@ impl SettingId {
             Self::Timezone => "Timezone",
             Self::Wifi => "Wi-Fi",
             Self::Upload => "Upload",
+            Self::UsbMode => "USB Mode",
             Self::RefreshBooks => "Refresh Books",
         }
     }
@@ -271,7 +275,7 @@ impl SettingsApp {
                     let _ = write!(buf, "Set");
                 }
             }
-            SettingId::Upload => {
+            SettingId::Upload | SettingId::UsbMode => {
                 let _ = write!(buf, "Start");
             }
             SettingId::RefreshBooks => match self.rescan {
@@ -347,7 +351,7 @@ impl SettingsApp {
                 self.wifi_edit = WifiEdit::Ssid;
                 return;
             }
-            SettingId::Upload => return,
+            SettingId::Upload | SettingId::UsbMode => return,
             SettingId::RefreshBooks => {
                 if !matches!(
                     self.rescan,
@@ -600,8 +604,19 @@ impl App<AppId> for SettingsApp {
                     } else {
                         k.file_size(name).unwrap_or(0)
                     };
+                    let hash = smol_epub::cache::fnv1a(name.as_bytes());
                     crate::apps::covers::delete_cached(k, name);
-                    let _ = crate::apps::covers::extract_and_cache(k, name, size);
+                    shared.covers.evict(hash);
+                    if let Some(img) = crate::apps::covers::extract_and_cache(k, name, size) {
+                        shared.covers.put_hero(hash, size, Some(img.to_cached()));
+                        if let Some(thumb) = crate::apps::covers::scale_cover(
+                            &img,
+                            crate::apps::covers::ROW_W,
+                            crate::apps::covers::ROW_H,
+                        ) {
+                            shared.covers.put_thumb(hash, size, Some(thumb.to_cached()));
+                        }
+                    }
                     self.rescan = RescanState::Scanning {
                         next_idx: idx + 1,
                         done: done + 1,
@@ -671,6 +686,9 @@ impl App<AppId> for SettingsApp {
                 let id = ITEMS[self.selected];
                 if id == SettingId::Upload {
                     return Transition::Push(AppId::Upload);
+                }
+                if id == SettingId::UsbMode {
+                    return Transition::Push(AppId::UsbMode);
                 }
                 self.adjust(shared, true);
                 if id.needs_full_redraw() {
@@ -743,6 +761,9 @@ impl App<AppId> for SettingsApp {
                 }
                 if id == SettingId::Upload {
                     return Transition::Push(AppId::Upload);
+                }
+                if id == SettingId::UsbMode {
+                    return Transition::Push(AppId::UsbMode);
                 }
                 self.adjust(shared, up);
                 if id.needs_full_redraw() {

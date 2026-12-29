@@ -17,6 +17,7 @@ pub mod widgets;
 
 pub mod settings;
 pub mod upload;
+pub mod usb_mode;
 
 pub const RECENT_FILE: &str = "RECENT";
 
@@ -98,9 +99,10 @@ pub enum AppId {
     Files,
     Reader,
     Settings,
-    // upload bypasses the App trait; AppManager::needs_special_mode
-    // returns true for this variant and run_special_mode handles it
+    // special modes bypass the App trait; AppManager::needs_special_mode
+    // returns true and run_special_mode handles them directly
     Upload,
+    UsbMode,
 }
 
 impl AppIdType for AppId {
@@ -112,6 +114,10 @@ impl AppId {
         self as u8
     }
 
+    pub const fn is_special_mode(self) -> bool {
+        matches!(self, Self::Upload | Self::UsbMode)
+    }
+
     pub const fn from_raw(raw: u8) -> Option<Self> {
         match raw {
             0 => Some(Self::Home),
@@ -119,6 +125,7 @@ impl AppId {
             2 => Some(Self::Reader),
             3 => Some(Self::Settings),
             4 => Some(Self::Upload),
+            5 => Some(Self::UsbMode),
             _ => None,
         }
     }

@@ -342,10 +342,11 @@ impl ReaderApp {
         match result {
             Ok(img) => {
                 log::info!(
-                    "reader: decoded {}x{} image ({} bytes 1-bit)",
+                    "reader: decoded {}x{} image ({} bytes {}bpp)",
                     img.width,
                     img.height,
-                    img.data.len()
+                    img.data.len(),
+                    if img.is_2bpp { 2 } else { 1 },
                 );
                 if let Err(e) =
                     save_cached_image(k, dir, img_file, &img, self.epub.source_fingerprint)
@@ -802,10 +803,11 @@ impl ReaderApp {
                 let img_file = img_cache_str(&img_name);
 
                 log::info!(
-                    "precache: decoded {}x{} ({}B 1-bit)",
+                    "precache: decoded {}x{} ({}B {}bpp)",
                     image.width,
                     image.height,
-                    image.data.len()
+                    image.data.len(),
+                    if image.is_2bpp { 2 } else { 1 },
                 );
 
                 self.image_sizes.clear();
