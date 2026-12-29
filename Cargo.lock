@@ -1543,6 +1543,7 @@ dependencies = [
 [[package]]
 name = "smol-epub"
 version = "0.1.0"
+source = "git+https://github.com/hansmrtn/smol-epub?branch=main#1de3423f13eb7324845219c3d399069195dddafe"
 dependencies = [
  "log",
  "miniz_oxide",
