@@ -65,7 +65,7 @@ jobs:
 
       - name: Build Rust WebAssembly flasher
         run: |
-          wasm-pack build web-flasher --target web --release --out-dir ../dist/pkg
+          RUSTUP_TOOLCHAIN=stable wasm-pack build web-flasher --target web --release --out-dir ../dist/pkg
           rm -f dist/pkg/.gitignore
 
       - name: Assemble GitHub Pages site
