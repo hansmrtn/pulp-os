@@ -13,7 +13,8 @@ pub struct RawOutputPin {
 }
 
 impl RawOutputPin {
-    // safety: pin must not be in use by flash or another driver
+    /// # Safety
+    /// `pin` must not be in use by flash or another driver.
     pub unsafe fn new(pin: u8) -> Self {
         let mask = 1u32 << pin;
 

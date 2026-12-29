@@ -241,19 +241,18 @@ impl EpubState {
         cache::encode_v3_header(&hdr, &mut hdr_buf);
         hdr_buf[CACHE_FINGERPRINT_OFFSET..CACHE_FINGERPRINT_OFFSET + 4]
             .copy_from_slice(&self.source_fingerprint.to_le_bytes());
-        // write chapter table
-        // encode in chunks to avoid large stack buffers
-        let mut tbl_buf = [0u8; 8]; // one entry at a time
+
+        // Write every chapter table entry, then commit the complete header
+        // over a single open handle so an interrupted build cannot look valid.
+        let mut file = k.stream_cache(cf_str)?;
+        let mut tbl_buf = [0u8; 8];
         for i in 0..spine_len {
             cache::encode_chapter_table(&self.chapter_table[i..i + 1], &mut tbl_buf);
             let offset = cache::HEADER_SIZE as u32 + (i * cache::CHAPTER_ENTRY_SIZE) as u32;
-            k.write_cache_at(cf_str, offset, &tbl_buf[..cache::CHAPTER_ENTRY_SIZE])?;
+            file.write_at(offset, &tbl_buf[..cache::CHAPTER_ENTRY_SIZE])?;
         }
-
-        // Commit only after every table entry is durable.  An interrupted
-        // build therefore retains the incomplete header and is rebuilt on
-        // the next open instead of looking partially valid.
-        k.write_cache_at(cf_str, 0, &hdr_buf)?;
+        file.write_at(0, &hdr_buf)?;
+        file.close()?;
 
         self.chapters_cached = true;
         log::info!("epub: v3 cache complete ({} chapters)", spine_len);
@@ -281,7 +280,6 @@ impl EpubState {
         if self.cache_end == 0 {
             let spine_len = self.spine.len();
             let mut init_buf = [0u8; cache::HEADER_SIZE];
-            // write a minimal header (will be overwritten by finish_cache)
             let mut hdr = cache::CacheHeader::empty();
             hdr.version = cache::CACHE_V3;
             hdr.chapter_count = spine_len as u16;
@@ -290,17 +288,19 @@ impl EpubState {
             cache::encode_v3_header(&hdr, &mut init_buf);
             init_buf[CACHE_FINGERPRINT_OFFSET..CACHE_FINGERPRINT_OFFSET + 4]
                 .copy_from_slice(&self.source_fingerprint.to_le_bytes());
-            k.write_cache(cf_str, &init_buf)?;
-            // pad with zeroes for the chapter table
+
+            let mut file = k.stream_cache_create(cf_str)?;
+            file.write(&init_buf)?;
             let tbl_size = spine_len * cache::CHAPTER_ENTRY_SIZE;
             let zeros = [0u8; 64];
             let mut remaining = tbl_size;
             while remaining > 0 {
                 let chunk = remaining.min(zeros.len());
-                k.append_cache(cf_str, &zeros[..chunk])?;
+                file.write(&zeros[..chunk])?;
                 remaining -= chunk;
             }
-            self.cache_end = k.cache_file_size(cf_str)?;
+            file.close()?;
+            self.cache_end = (cache::HEADER_SIZE + tbl_size) as u32;
         }
 
         // Input can interrupt this at any await. The end offset only moves once

@@ -21,8 +21,7 @@ use log::info;
 use super::app::{AppLayer, Redraw, Transition};
 use crate::board::button::Button;
 use crate::drivers::input::Event;
-use crate::drivers::ssd1677::BUSY_TIMEOUT_MS;
-use crate::drivers::strip::StripBuffer;
+use crate::drivers::strip::{BUSY_TIMEOUT_MS, RenderState, StripBuffer};
 use crate::kernel::tasks;
 
 #[cfg(feature = "x4")]
@@ -83,6 +82,18 @@ fn is_power_event(ev: Event) -> bool {
         ev,
         Event::Press(Button::Power) | Event::Release(Button::Power)
     )
+}
+
+async fn wait_panel_ready(epd: &mut crate::board::Epd, deadline: Instant) {
+    #[cfg(feature = "picco")]
+    {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        let _ = embassy_time::with_timeout(rem, epd.wait_ready_async()).await;
+    }
+    #[cfg(feature = "x4")]
+    while epd.is_busy() && Instant::now() < deadline {
+        Timer::after(Duration::from_millis(2)).await;
+    }
 }
 
 #[cfg(feature = "x4")]
@@ -352,7 +363,6 @@ impl super::Kernel {
         if let Some(reading) = tasks::BATTERY.try_take() {
             self.battery = reading;
         }
-        #[cfg(feature = "picco")]
         if let Some(clock) = tasks::CLOCK_UTC.try_take() {
             self.clock_utc = clock;
         }
@@ -391,9 +401,9 @@ impl super::Kernel {
     async fn render<A: AppLayer>(&mut self, app_mgr: &mut A, redraw: Redraw) -> bool {
         let started = Instant::now();
         #[cfg(feature = "picco")]
-        let input_started = self.input_started.take();
+        let input_origin = self.input_started.take().unwrap_or(started);
         #[cfg(feature = "x4")]
-        let input_started: Option<Instant> = None;
+        let input_origin = started;
 
         let (shown, sleep_requested) = self.refresh(app_mgr, redraw).await;
         if let Some(kind) = shown {
@@ -403,8 +413,7 @@ impl super::Kernel {
                 "perf: display {} {}ms (input {}ms)",
                 kind,
                 now.duration_since(started).as_millis(),
-                now.duration_since(input_started.unwrap_or(started))
-                    .as_millis()
+                now.duration_since(input_origin).as_millis()
             );
         }
         sleep_requested
@@ -488,8 +497,8 @@ impl super::Kernel {
                 #[cfg(feature = "x4")]
                 self.epd
                     .partial_phase3_sync(self.strip, &_rs, &|s: &mut StripBuffer| app_mgr.draw(s));
-                let sleep;
-                (deferred, sleep) = self.finish_refresh(app_mgr, sleep_requested).await;
+                let (late, sleep) = self.finish_refresh(app_mgr, sleep_requested).await;
+                deferred = deferred.or(late);
                 sleep_requested |= sleep;
             }
 
@@ -560,7 +569,7 @@ impl super::Kernel {
         &mut self,
         app_mgr: &A,
         r: crate::ui::Region,
-    ) -> Option<crate::drivers::ssd1677::RenderState> {
+    ) -> Option<RenderState> {
         let draw = |s: &mut StripBuffer| app_mgr.draw(s);
         let delay = &mut self.delay;
         #[cfg(feature = "picco")]
@@ -663,49 +672,31 @@ impl super::Kernel {
             }
 
             let event = if allow_background {
-                let mut handle = super::KernelHandle::new(
-                    &self.sd,
-                    self.sd_ok,
-                    self.battery,
-                    #[cfg(feature = "picco")]
-                    self.clock_utc,
-                )
-                .while_display_busy();
+                let mut handle =
+                    super::KernelHandle::new(&self.sd, self.sd_ok, self.battery, self.clock_utc)
+                        .while_display_busy();
                 let work = async {
                     app_mgr.run_background(&mut handle).await;
                     // idle background work returns at once; let other tasks run
                     Timer::after(tick).await;
                 };
-                let epd = &mut self.epd;
-                let panel = async {
-                    #[cfg(feature = "picco")]
-                    {
-                        let rem = deadline.saturating_duration_since(Instant::now());
-                        let _ = embassy_time::with_timeout(rem, epd.wait_ready_async()).await;
-                    }
-                    #[cfg(feature = "x4")]
-                    while epd.is_busy() && Instant::now() < deadline {
-                        Timer::after(Duration::from_millis(2)).await;
-                    }
-                };
-                match select3(tasks::next_input(), panel, work).await {
+                match select3(
+                    tasks::next_input(),
+                    wait_panel_ready(&mut self.epd, deadline),
+                    work,
+                )
+                .await
+                {
                     Either3::First(event) => Some(event),
                     _ => None,
                 }
             } else {
-                let epd = &mut self.epd;
-                let panel = async {
-                    #[cfg(feature = "picco")]
-                    {
-                        let rem = deadline.saturating_duration_since(Instant::now());
-                        let _ = embassy_time::with_timeout(rem, epd.wait_ready_async()).await;
-                    }
-                    #[cfg(feature = "x4")]
-                    while epd.is_busy() && Instant::now() < deadline {
-                        Timer::after(Duration::from_millis(2)).await;
-                    }
-                };
-                match select(tasks::next_input(), panel).await {
+                match select(
+                    tasks::next_input(),
+                    wait_panel_ready(&mut self.epd, deadline),
+                )
+                .await
+                {
                     Either::First(event) => Some(event),
                     Either::Second(()) => None,
                 }
@@ -731,7 +722,7 @@ impl super::Kernel {
                     && (!suppressed_before
                         || matches!(hw_event, Event::Touch(_) | Event::FrontlightChanged(_)));
                 #[cfg(feature = "x4")]
-                let dispatch = !suppressed_before;
+                let dispatch = !sleep_requested && !suppressed_before;
                 if dispatch {
                     let transition = self.dispatch_input(hw_event, app_mgr);
                     sleep_requested |= app_mgr.take_sleep_request();
@@ -797,7 +788,6 @@ impl super::Kernel {
         use embedded_graphics::prelude::*;
         use embedded_graphics::text::Text;
 
-        #[cfg(feature = "picco")]
         let clock_seed = self.clock_utc.map_or(0u64, |t| {
             ((t.year as u64) << 40)
                 | ((t.month as u64) << 32)
@@ -806,8 +796,6 @@ impl super::Kernel {
                 | ((t.minute as u64) << 8)
                 | (t.second as u64)
         });
-        #[cfg(feature = "x4")]
-        let clock_seed = 0u64;
         let seed = clock_seed ^ Instant::now().as_micros();
         let seq = super::rtc_session::saved_sequence();
 
@@ -851,14 +839,15 @@ impl super::Kernel {
         self.epd.enter_deep_sleep();
         info!("display: deep sleep mode 1");
 
+        // Let go first, or the press would wake the device again. Bounded:
+        // a stuck button must not keep everything powered.
+        let released = Instant::now() + Duration::from_secs(5);
+        while crate::board::power_button_is_low() && Instant::now() < released {
+            Timer::after_millis(10).await;
+        }
+
         #[cfg(feature = "picco")]
         {
-            // Let go first, or the press would wake the device again. Bounded:
-            // a stuck button must not keep everything powered.
-            let released = Instant::now() + Duration::from_secs(5);
-            while crate::board::power_button_is_low() && Instant::now() < released {
-                Timer::after_millis(10).await;
-            }
             tasks::PREPARE_INPUT_SLEEP.signal(());
             if !matches!(
                 embassy_time::with_timeout(

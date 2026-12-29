@@ -1,5 +1,5 @@
 // Persistent book cover thumbnails for Home and Files.
-// Stored as .pulp/<8hex>/COVER6.BIN with an 8-byte header:
+// Stored as _PULP/<8hex>/COVER8.BIN with an 8-byte header:
 //   [width_and_bpp: u16 LE (bit 15 = 2bpp), height: u16 LE, file_size: u32 LE]
 // width == 0 && height == 0 records that this EPUB has no usable cover so we
 // do not re-parse its ZIP/OPF on every screen visit.
@@ -147,7 +147,7 @@ fn sample_darkness_cover(
             count += 1;
         }
     }
-    if count == 0 { 0 } else { (sum / count) as i32 }
+    sum.checked_div(count).unwrap_or(0) as i32
 }
 
 // Reconstruct a crisp 4-level grayscale (2bpp) cover on Picco or clean
@@ -410,75 +410,115 @@ fn find_cover_in_zip(zip: &ZipIndex) -> Option<usize> {
     best
 }
 
-fn extract_cover(k: &mut KernelHandle<'_>, epub_name: &str, file_size: u32) -> Option<CoverImage> {
-    if file_size < 22 {
-        log::warn!("cover: {}: too small ({})", epub_name, file_size);
-        return None;
-    }
-    let tail_size = (file_size as usize).min(4096);
-    let tail_offset = file_size - tail_size as u32;
-    let mut tail = Vec::new();
-    if tail.try_reserve_exact(tail_size).is_err() {
-        return None;
-    }
-    tail.resize(tail_size, 0);
-    let n = k.read_chunk(epub_name, tail_offset, &mut tail).ok()?;
-    let (cd_offset, cd_size) = match ZipIndex::parse_eocd(&tail[..n], file_size) {
-        Ok(v) => v,
-        Err(e) => {
-            log::warn!("cover: {}: EOCD failed: {}", epub_name, e);
-            return None;
-        }
-    };
-    drop(tail);
-    let cd_size = cd_size as usize;
-    if cd_size > MAX_CD_SIZE || !resource::heap_admission(cd_size, "cover CD") {
-        log::warn!("cover: {}: CD too large ({})", epub_name, cd_size);
-        return None;
-    }
-    let mut cd_buf = Vec::new();
-    cd_buf.try_reserve_exact(cd_size).ok()?;
-    cd_buf.resize(cd_size, 0);
-    let mut total = 0usize;
-    while total < cd_size {
-        let rd = k
-            .read_chunk(epub_name, cd_offset + total as u32, &mut cd_buf[total..])
-            .ok()?;
-        if rd == 0 {
-            return None;
-        }
-        total += rd;
-    }
-    let mut zip = ZipIndex::new();
-    if let Err(e) = zip.parse_central_directory(&cd_buf) {
-        log::warn!("cover: {}: CD parse failed: {}", epub_name, e);
-        return None;
-    }
-    drop(cd_buf);
+pub(crate) struct OpenedOpf {
+    pub zip: ZipIndex,
+    pub opf_data: Vec<u8>,
+    opf_dir_buf: [u8; epub::OPF_PATH_CAP],
+    opf_dir_len: usize,
+}
 
-    let mut opf_path_buf = [0u8; epub::OPF_PATH_CAP];
-    let opf_path_len = if let Some(ci) = zip.find("META-INF/container.xml") {
-        let container =
-            smol_epub::zip::extract_entry(zip.entry(ci), zip.entry(ci).local_offset, |off, b| {
-                k.read_chunk(epub_name, off, b).map_err(|_| "read")
-            })
-            .ok()?;
-        epub::parse_container(&container, &mut opf_path_buf).ok()?
-    } else {
-        epub::find_opf_in_zip(&zip, &mut opf_path_buf).ok()?
+impl OpenedOpf {
+    pub fn opf_dir(&self) -> &str {
+        core::str::from_utf8(&self.opf_dir_buf[..self.opf_dir_len]).unwrap_or("")
+    }
+}
+
+// Parse an EPUB's central directory and extract its OPF over a single open
+// FileCursor (avoiding repeated FAT directory scans and cluster walks).
+pub(crate) fn open_epub_opf(
+    k: &mut KernelHandle<'_>,
+    epub_name: &str,
+    file_size: u32,
+) -> Option<OpenedOpf> {
+    if file_size < 22 {
+        return None;
+    }
+    k.with_file_cursor(epub_name, |cursor| {
+        let tail_size = (file_size as usize).min(4096);
+        let tail_offset = file_size - tail_size as u32;
+        let mut tail = Vec::new();
+        tail.try_reserve_exact(tail_size)
+            .map_err(|_| crate::error::Error::new(crate::error::ErrorKind::OutOfMemory, "opf: tail"))?;
+        tail.resize(tail_size, 0);
+        let n = cursor.read_at(tail_offset, &mut tail)?;
+        let (cd_offset, cd_size) = ZipIndex::parse_eocd(&tail[..n], file_size)?;
+        drop(tail);
+
+        let cd_size = cd_size as usize;
+        if cd_size > MAX_CD_SIZE || !resource::heap_admission(cd_size, "epub CD") {
+            return Err(crate::error::Error::new(
+                crate::error::ErrorKind::OutOfMemory,
+                "opf: CD too large",
+            ));
+        }
+        let mut cd_buf = Vec::new();
+        cd_buf
+            .try_reserve_exact(cd_size)
+            .map_err(|_| crate::error::Error::new(crate::error::ErrorKind::OutOfMemory, "opf: CD"))?;
+        cd_buf.resize(cd_size, 0);
+        let mut total = 0usize;
+        while total < cd_size {
+            let rd = cursor.read_at(cd_offset + total as u32, &mut cd_buf[total..])?;
+            if rd == 0 {
+                return Err(crate::error::Error::new(
+                    crate::error::ErrorKind::InvalidData,
+                    "opf: CD truncated",
+                ));
+            }
+            total += rd;
+        }
+        let mut zip = ZipIndex::new();
+        zip.parse_central_directory(&cd_buf)?;
+        drop(cd_buf);
+
+        let mut opf_path_buf = [0u8; epub::OPF_PATH_CAP];
+        let opf_path_len = if let Some(ci) = zip.find("META-INF/container.xml") {
+            let container = smol_epub::zip::extract_entry(
+                zip.entry(ci),
+                zip.entry(ci).local_offset,
+                |off, b| cursor.read_at(off, b).map_err(|_| "read"),
+            )?;
+            epub::parse_container(&container, &mut opf_path_buf)?
+        } else {
+            epub::find_opf_in_zip(&zip, &mut opf_path_buf)?
+        };
+        let opf_path = core::str::from_utf8(&opf_path_buf[..opf_path_len])
+            .map_err(|_| crate::error::Error::new(crate::error::ErrorKind::BadEncoding, "opf: path"))?;
+        let opf_idx = zip
+            .find(opf_path)
+            .or_else(|| zip.find_icase(opf_path))
+            .ok_or(crate::error::Error::new(
+                crate::error::ErrorKind::NotFound,
+                "opf: missing",
+            ))?;
+        let opf_data = smol_epub::zip::extract_entry(
+            zip.entry(opf_idx),
+            zip.entry(opf_idx).local_offset,
+            |off, b| cursor.read_at(off, b).map_err(|_| "read"),
+        )?;
+        let dir_len = opf_path.rsplit_once('/').map(|(d, _)| d.len()).unwrap_or(0);
+        Ok(OpenedOpf {
+            zip,
+            opf_data,
+            opf_dir_buf: opf_path_buf,
+            opf_dir_len: dir_len,
+        })
+    })
+    .ok()
+}
+
+fn extract_cover(k: &mut KernelHandle<'_>, epub_name: &str, file_size: u32) -> Option<CoverImage> {
+    let opened = match open_epub_opf(k, epub_name, file_size) {
+        Some(v) => v,
+        None => {
+            log::warn!("cover: {}: failed to read OPF ({}B)", epub_name, file_size);
+            return None;
+        }
     };
-    let opf_path = core::str::from_utf8(&opf_path_buf[..opf_path_len]).ok()?;
-    let opf_idx = zip.find(opf_path).or_else(|| zip.find_icase(opf_path))?;
-    let opf_data = smol_epub::zip::extract_entry(
-        zip.entry(opf_idx),
-        zip.entry(opf_idx).local_offset,
-        |off, b| k.read_chunk(epub_name, off, b).map_err(|_| "read"),
-    )
-    .ok()?;
-    let opf_dir = opf_path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
-    let opf_cover = epub::find_cover_image(&opf_data, opf_dir, &zip)
-        .filter(|&i| ImageFormat::from_path(zip.entry_name(i)).is_some());
-    drop(opf_data);
+    let opf_cover = epub::find_cover_image(&opened.opf_data, opened.opf_dir(), &opened.zip)
+        .filter(|&i| ImageFormat::from_path(opened.zip.entry_name(i)).is_some());
+    let zip = opened.zip;
+    drop(opened.opf_data);
 
     let Some(cover_idx) = opf_cover.or_else(|| find_cover_in_zip(&zip)) else {
         log::info!("cover: {}: no cover image found", epub_name);

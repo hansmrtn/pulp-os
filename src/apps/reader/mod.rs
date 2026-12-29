@@ -7,7 +7,6 @@ mod paging;
 
 pub use pulp_kernel::util::decode_utf8_char;
 
-use crate::apps::PendingSetting;
 use crate::fonts::bitmap::{self, BitmapFont};
 
 use alloc::boxed::Box;
@@ -29,7 +28,6 @@ use crate::drivers::strip::StripBuffer;
 use crate::error::{Error, ErrorKind};
 use crate::fonts;
 use crate::kernel::KernelHandle;
-use crate::kernel::QuickAction;
 use crate::kernel::work_queue;
 use crate::kernel::work_queue::DecodedImage;
 use crate::state::AppServices;
@@ -241,7 +239,7 @@ pub(super) const CHAPTER_CACHE_MAX: usize = 96 * 1024;
 #[cfg(feature = "picco")]
 pub(super) const CHAPTER_CACHE_MAX: usize = 2 * 1024 * 1024;
 pub(super) const CACHE_FINGERPRINT_OFFSET: usize = 120;
-pub(super) const EPUB_CENTRAL_DIRECTORY_MAX: usize = 64 * 1024;
+pub(super) const EPUB_CENTRAL_DIRECTORY_MAX: usize = crate::board::caps::COVER_MAX_CD;
 
 // images <= this size are dispatched to async worker for decoding;
 // images > this size are decoded on main loop via streaming SD reads
@@ -269,14 +267,6 @@ pub(super) const LOADING_REGION: Region = Region::new(24, 112, 432, 32);
 const PROGRESS_REGION: Region = Region::new(0, READER_BOTTOM - 5, SCREEN_W, 5);
 #[cfg(feature = "picco")]
 const PROGRESS_REGION: Region = Region::new(0, SCREEN_H - 2, SCREEN_W, 2);
-
-pub const QA_FONT_SIZE: u8 = 1;
-pub(super) const QA_BOOKMARK: u8 = 2;
-pub(super) const QA_PREV_CHAPTER: u8 = 3;
-pub(super) const QA_NEXT_CHAPTER: u8 = 4;
-pub(super) const QA_TOC: u8 = 5;
-
-pub(super) const QA_MAX: usize = 5;
 
 // reader state machine:
 // NeedBookmark -> NeedInit -> NeedOpf -> NeedToc -> NeedCache -> NeedIndex -> NeedPage -> Ready
@@ -335,10 +325,6 @@ impl LineSpan {
     #[inline]
     pub(super) fn is_image_origin(&self) -> bool {
         self.is_image() && self.len > 0
-    }
-
-    pub(super) fn style(&self) -> fonts::Style {
-        Self::style_from_flags(self.flags)
     }
 
     pub(super) fn style_from_flags(flags: u8) -> fonts::Style {
@@ -598,8 +584,6 @@ pub struct ReaderApp {
     pub(super) applied_font_idx: u8,
 
     pub(super) chrome_font: Option<&'static BitmapFont>,
-    pub(super) qa_buf: [QuickAction; QA_MAX],
-    pub(super) qa_count: u8,
 
     #[cfg(feature = "x4")]
     pub(super) bat_pct: u8,
@@ -634,7 +618,7 @@ impl ReaderApp {
     fn toc_region(&self) -> Region {
         #[cfg(feature = "picco")]
         {
-            return Region::new(0, 0, SCREEN_W, SCREEN_H);
+            Region::new(0, 0, SCREEN_W, SCREEN_H)
         }
         #[cfg(feature = "x4")]
         self.text_region()
@@ -711,9 +695,6 @@ impl ReaderApp {
 
             chrome_font: None,
 
-            qa_buf: [QuickAction::trigger(0, "", ""); QA_MAX],
-            qa_count: 0,
-
             #[cfg(feature = "x4")]
             bat_pct: 0,
             #[cfg(feature = "picco")]
@@ -750,15 +731,6 @@ impl ReaderApp {
         self.perf_label = "";
     }
 
-    // 0 = XSmall, 1 = Small, 2 = Medium, 3 = Large, 4 = XLarge
-    pub fn set_book_font_size(&mut self, idx: u8) {
-        self.set_preferred_style(idx, self.reading_theme_idx);
-    }
-
-    pub fn set_reading_theme(&mut self, idx: u8) {
-        self.set_preferred_style(self.book_font_size_idx, idx);
-    }
-
     pub fn set_preferred_style(&mut self, font: u8, theme: u8) {
         if self.fonts.is_some()
             && self.book_font_size_idx == font
@@ -766,7 +738,6 @@ impl ReaderApp {
         {
             return;
         }
-        #[cfg(feature = "picco")]
         let anchor = (self.filename_len > 0
             && matches!(
                 self.state,
@@ -777,8 +748,6 @@ impl ReaderApp {
         self.reading_theme_idx = theme;
         self.apply_theme_layout();
         self.apply_font_metrics();
-        self.rebuild_quick_actions();
-        #[cfg(feature = "picco")]
         if let Some(offset) = anchor {
             self.reset_paging();
             self.restore_offset = Some(offset);
@@ -892,11 +861,24 @@ impl ReaderApp {
     }
 
     #[cfg(feature = "picco")]
+    fn showing_marks_in_toc(&self) -> bool {
+        self.toc_showing_marks || self.epub.toc.as_ref().is_none_or(|t| t.is_empty())
+    }
+
+    fn contents_len(&self) -> usize {
+        #[cfg(feature = "picco")]
+        if self.showing_marks_in_toc() {
+            return self.marks.len();
+        }
+        self.epub.toc.as_ref().map_or(0, |toc| toc.len())
+    }
+
+    #[cfg(feature = "picco")]
     pub fn browse_contents(&mut self, forward: bool, ctx: &mut AppContext) {
         if self.state != State::ShowToc {
             return;
         }
-        let len = self.epub.toc.as_ref().map_or(0, |toc| toc.len());
+        let len = self.contents_len();
         let visible = self.toc_visible_lines();
         let next = if forward {
             if self.epub.toc_scroll + visible >= len {
@@ -1056,11 +1038,9 @@ impl ReaderApp {
         let mut lbuf = StackFmt::<28>::new();
 
         let _ = write!(lbuf, "Caching {}/{}", cached_ch, total_ch);
-        let pct = if total_ch > 0 {
-            ((cached_ch * 80) / total_ch).min(80) as u8
-        } else {
-            80
-        };
+        let pct = (cached_ch * 80)
+            .checked_div(total_ch)
+            .map_or(80, |v| v.min(80)) as u8;
 
         self.set_loading(ctx, lbuf.as_str(), pct);
     }
@@ -1095,7 +1075,7 @@ impl ReaderApp {
                 ctx.mark_dirty(PAGE_REGION);
             }
             ActionEvent::Press(Action::Next) | ActionEvent::Repeat(Action::Next) => {
-                let len = self.epub.toc.as_ref().map_or(0, |t| t.len());
+                let len = self.contents_len();
                 if len > 0 {
                     if self.epub.toc_selected + 1 < len {
                         self.epub.toc_selected += 1;
@@ -1111,7 +1091,7 @@ impl ReaderApp {
                 }
             }
             ActionEvent::Press(Action::Prev) | ActionEvent::Repeat(Action::Prev) => {
-                let len = self.epub.toc.as_ref().map_or(0, |t| t.len());
+                let len = self.contents_len();
                 if len > 0 {
                     if self.epub.toc_selected > 0 {
                         self.epub.toc_selected -= 1;
@@ -1129,6 +1109,24 @@ impl ReaderApp {
                 }
             }
             ActionEvent::Press(Action::Select) | ActionEvent::Press(Action::NextJump) => {
+                #[cfg(feature = "picco")]
+                if self.showing_marks_in_toc() {
+                    if let Some(mark) = self.marks.get(self.epub.toc_selected).copied() {
+                        if self.is_epub && mark.chapter != self.epub.chapter {
+                            self.epub.chapter = mark.chapter;
+                            self.epub.ch_cache = Vec::new();
+                        }
+                        self.reset_paging();
+                        self.restore_offset = Some(mark.byte_offset);
+                        self.state = if self.is_epub {
+                            State::NeedIndex
+                        } else {
+                            State::NeedPage
+                        };
+                        ctx.mark_dirty(PAGE_REGION);
+                    }
+                    return Transition::None;
+                }
                 let Some(toc) = self.epub.toc.as_ref() else {
                     self.state = State::Ready;
                     return Transition::None;
@@ -1210,47 +1208,65 @@ impl ReaderApp {
     pub fn bg_work_tick(&mut self, k: &mut KernelHandle<'_>) {
         #[cfg(feature = "picco")]
         self.poll_opening_cover(k);
-        match self.epub.bg_cache {
-            BgCacheState::WaitImage => self.poll_image_wait(k),
-            _ => {}
+        if self.epub.bg_cache == BgCacheState::WaitImage {
+            self.poll_image_wait(k);
         }
     }
 
-    fn rebuild_quick_actions(&mut self) {
-        let mut n = 0usize;
-
-        self.qa_buf[n] = QuickAction::cycle(
-            QA_FONT_SIZE,
-            "Book Font",
-            self.book_font_size_idx,
-            fonts::FONT_SIZE_NAMES,
-        );
-        n += 1;
-
-        self.qa_buf[n] = QuickAction::trigger(
-            QA_BOOKMARK,
-            "Bookmark",
-            if self.is_current_page_bookmarked() {
-                "Remove"
-            } else {
-                "Save"
-            },
-        );
-        n += 1;
-
-        if self.is_epub && self.epub.spine.len() > 1 {
-            self.qa_buf[n] = QuickAction::trigger(QA_PREV_CHAPTER, "Prev Ch", "<<<");
-            n += 1;
-            self.qa_buf[n] = QuickAction::trigger(QA_NEXT_CHAPTER, "Next Ch", ">>>");
-            n += 1;
+    pub fn prev_chapter(&mut self) {
+        if self.is_epub && self.epub.chapter > 0 {
+            self.epub.chapter -= 1;
+            self.reset_paging();
+            self.restore_offset = Some(0);
+            self.goto_last_page = false;
+            self.state = State::NeedIndex;
+            self.begin_perf("chapter-jump");
         }
+    }
 
-        if self.is_epub && self.epub.toc.as_ref().is_some_and(|t| !t.is_empty()) {
-            self.qa_buf[n] = QuickAction::trigger(QA_TOC, "Contents", "Open");
-            n += 1;
+    pub fn next_chapter(&mut self) {
+        if self.is_epub && (self.epub.chapter as usize + 1) < self.epub.spine.len() {
+            self.epub.chapter += 1;
+            self.reset_paging();
+            self.restore_offset = Some(0);
+            self.goto_last_page = false;
+            self.state = State::NeedIndex;
+            self.begin_perf("chapter-jump");
         }
+    }
 
-        self.qa_count = n as u8;
+    pub fn open_contents(&mut self, ctx: &mut AppContext) {
+        let has_toc = self.is_epub && self.epub.toc.as_ref().is_some_and(|t| !t.is_empty());
+        #[cfg(feature = "picco")]
+        let has_marks = !self.marks.is_empty();
+        #[cfg(feature = "x4")]
+        let has_marks = false;
+        if has_toc || has_marks {
+            #[cfg(feature = "picco")]
+            {
+                self.toc_showing_marks = !has_toc;
+            }
+            self.epub.toc_selected = 0;
+            self.epub.toc_scroll = 0;
+            if let Some(toc) = self.epub.toc.as_ref()
+                && let Some(i) = toc.entries[..toc.len()]
+                    .iter()
+                    .position(|e| e.spine_idx == self.epub.chapter)
+            {
+                self.epub.toc_selected = i;
+                let vis = self.toc_visible_lines();
+                if i >= vis {
+                    self.epub.toc_scroll = i + 1 - vis;
+                }
+            }
+            self.state = State::ShowToc;
+            #[cfg(feature = "picco")]
+            {
+                self.toc_focused = false;
+            }
+            self.clear_perf();
+            ctx.mark_dirty(PAGE_REGION);
+        }
     }
 
     fn apply_font_metrics(&mut self) {
@@ -1565,7 +1581,6 @@ impl App<AppId> for ReaderApp {
         self.image_refresh_pending = false;
 
         self.is_epub = epub::is_epub_filename(self.name());
-        self.rebuild_quick_actions();
         self.apply_theme_layout();
         self.reset_paging();
         self.epub.ch_cache = Vec::new();
@@ -1802,7 +1817,6 @@ impl App<AppId> for ReaderApp {
                         }
                     }
                 }
-                self.rebuild_quick_actions();
                 self.state = State::NeedCache;
                 self.set_loading(ctx, "Caching", 55);
             }
@@ -2129,110 +2143,8 @@ impl App<AppId> for ReaderApp {
                 Transition::None
             }
 
-            // LongPress(Select): reserved for bookmark toggle (Phase 6)
-            // ActionEvent::LongPress(Action::Select) => { ... }
             _ => Transition::None,
         }
-    }
-
-    fn quick_actions(&self) -> &[QuickAction] {
-        &self.qa_buf[..self.qa_count as usize]
-    }
-
-    fn on_quick_trigger(&mut self, id: u8, ctx: &mut AppContext, _shared: &mut AppServices) {
-        match id {
-            QA_BOOKMARK => {
-                self.toggle_page_bookmark();
-                self.rebuild_quick_actions();
-                ctx.mark_dirty(PAGE_REGION);
-            }
-            QA_PREV_CHAPTER => {
-                if self.is_epub && self.epub.chapter > 0 {
-                    self.epub.chapter -= 1;
-                    #[cfg(feature = "picco")]
-                    {
-                        self.reset_paging();
-                        self.restore_offset = Some(0);
-                    }
-                    self.goto_last_page = false;
-                    self.state = State::NeedIndex;
-                    self.begin_perf("chapter-jump");
-                }
-            }
-            QA_NEXT_CHAPTER => {
-                if self.is_epub && (self.epub.chapter as usize + 1) < self.epub.spine.len() {
-                    self.epub.chapter += 1;
-                    #[cfg(feature = "picco")]
-                    {
-                        self.reset_paging();
-                        self.restore_offset = Some(0);
-                    }
-                    self.goto_last_page = false;
-                    self.state = State::NeedIndex;
-                    self.begin_perf("chapter-jump");
-                }
-            }
-            QA_TOC => {
-                let has_toc = self.is_epub && self.epub.toc.as_ref().is_some_and(|t| !t.is_empty());
-                #[cfg(feature = "picco")]
-                let has_marks = !self.marks.is_empty();
-                #[cfg(feature = "x4")]
-                let has_marks = false;
-                if has_toc || has_marks {
-                    #[cfg(feature = "picco")]
-                    {
-                        self.toc_showing_marks = !has_toc;
-                    }
-                    self.epub.toc_selected = 0;
-                    self.epub.toc_scroll = 0;
-                    if let Some(toc) = self.epub.toc.as_ref()
-                        && let Some(i) = toc.entries[..toc.len()]
-                            .iter()
-                            .position(|e| e.spine_idx == self.epub.chapter)
-                    {
-                        self.epub.toc_selected = i;
-                        let vis = self.toc_visible_lines();
-                        if i >= vis {
-                            self.epub.toc_scroll = i + 1 - vis;
-                        }
-                    }
-                    self.state = State::ShowToc;
-                    #[cfg(feature = "picco")]
-                    {
-                        self.toc_focused = false;
-                    }
-                    self.clear_perf();
-                    ctx.mark_dirty(PAGE_REGION);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn on_quick_cycle_update(
-        &mut self,
-        id: u8,
-        value: u8,
-        _ctx: &mut AppContext,
-        _shared: &mut AppServices,
-    ) {
-        if id == QA_FONT_SIZE {
-            self.book_font_size_idx = value;
-            self.apply_font_metrics();
-            self.clear_perf();
-            if self.state == State::Ready {
-                if self.is_epub && self.epub.chapters_cached {
-                    self.state = State::NeedIndex;
-                } else {
-                    self.state = State::NeedPage;
-                }
-            }
-            self.rebuild_quick_actions();
-        }
-    }
-
-    fn pending_setting(&self) -> Option<PendingSetting> {
-        Some(PendingSetting::BookFontSize(self.book_font_size_idx))
     }
 
     fn save_state(&self, shared: &mut AppServices) {
@@ -2274,7 +2186,7 @@ impl App<AppId> for ReaderApp {
                 return Transition::None;
             };
             let idx = self.epub.toc_scroll + row;
-            if self.toc_showing_marks || !has_toc {
+            if self.showing_marks_in_toc() {
                 if let Some(mark) = self.marks.get(idx).copied() {
                     if self.is_epub && mark.chapter != self.epub.chapter {
                         self.epub.chapter = mark.chapter;
@@ -2282,7 +2194,11 @@ impl App<AppId> for ReaderApp {
                     }
                     self.reset_paging();
                     self.restore_offset = Some(mark.byte_offset);
-                    self.state = State::NeedIndex;
+                    self.state = if self.is_epub {
+                        State::NeedIndex
+                    } else {
+                        State::NeedPage
+                    };
                     ctx.mark_dirty(PAGE_REGION);
                 }
                 return Transition::None;
@@ -2310,18 +2226,14 @@ impl App<AppId> for ReaderApp {
         if self.state != State::ShowToc {
             return;
         }
+        let len = self.contents_len();
         let next = crate::apps::widgets::touch_layout::list_hit(
             x,
             y,
             self.toc_row_height(),
             self.toc_visible_lines(),
         )
-        .filter(|&row| {
-            self.epub
-                .toc
-                .as_ref()
-                .is_some_and(|toc| self.epub.toc_scroll + row < toc.len())
-        });
+        .filter(|&row| self.epub.toc_scroll + row < len);
         if next != self.toc_pressed {
             self.clear_touch_press(ctx);
             if let Some(row) = next {
@@ -2528,16 +2440,15 @@ impl App<AppId> for ReaderApp {
 
         #[cfg(feature = "x4")]
         if self.state == State::ShowToc {
-            let toc_ref = self.epub.toc.as_ref().unwrap();
+            let Some(toc_ref) = self.epub.toc.as_ref() else {
+                return;
+            };
             let toc_len = toc_ref.len();
             let tx = self.text_margin as i32;
             let ty = self.text_y as i32;
             if self.fonts.is_some() {
                 let font = fonts::body_font(self.book_font_size_idx);
-                #[cfg(feature = "x4")]
                 let line_h = font.line_height as i32;
-                #[cfg(feature = "picco")]
-                let line_h = self.toc_row_height() as i32;
                 let ascent = font.ascent as i32;
                 let vis_max = (self.text_area_h as i32 / line_h) as usize;
                 let visible = vis_max.min(toc_len.saturating_sub(self.epub.toc_scroll));
@@ -2576,10 +2487,7 @@ impl App<AppId> for ReaderApp {
                 }
             } else {
                 let style = MonoTextStyle::new(&FONT_9X18, BinaryColor::On);
-                #[cfg(feature = "x4")]
                 let row_h = LINE_H;
-                #[cfg(feature = "picco")]
-                let row_h = self.toc_row_height();
                 let vis_max = (self.text_area_h / row_h) as usize;
                 let visible = vis_max.min(toc_len.saturating_sub(self.epub.toc_scroll));
                 for i in 0..visible {
@@ -2662,9 +2570,11 @@ impl App<AppId> for ReaderApp {
 
                                 // count reserved image lines for vertical centering
                                 let mut img_line_count = 0i32;
-                                for j in i..self.pg.line_count {
-                                    if self.pg.lines[j].is_image()
-                                        && (j == i || !self.pg.lines[j].is_image_origin())
+                                for (offset, line_span) in
+                                    self.pg.lines[i..self.pg.line_count].iter().enumerate()
+                                {
+                                    if line_span.is_image()
+                                        && (offset == 0 || !line_span.is_image_origin())
                                     {
                                         img_line_count += 1;
                                     } else {
@@ -2730,18 +2640,26 @@ impl App<AppId> for ReaderApp {
 
                     let line = &self.pg.buf[start..end];
                     let mut cx = self.text_margin as i32 + x_indent;
-                    let mut sty = span.style();
+                    let mut bold = span.flags & LineSpan::FLAG_BOLD != 0;
+                    let mut italic = span.flags & LineSpan::FLAG_ITALIC != 0;
+                    let mut heading = span.flags & LineSpan::FLAG_HEADING != 0;
+                    let mut sty = LineSpan::style_from_flags(span.flags);
                     let mut j = 0usize;
                     while j < line.len() {
                         let b = line[j];
                         if b == MARKER && j + 1 < line.len() {
-                            sty = match line[j + 1] {
-                                BOLD_ON => fonts::Style::Bold,
-                                ITALIC_ON => fonts::Style::Italic,
-                                HEADING_ON => fonts::Style::Heading,
-                                BOLD_OFF | ITALIC_OFF | HEADING_OFF => fonts::Style::Regular,
-                                _ => sty,
-                            };
+                            match line[j + 1] {
+                                BOLD_ON => bold = true,
+                                BOLD_OFF => bold = false,
+                                ITALIC_ON => italic = true,
+                                ITALIC_OFF => italic = false,
+                                HEADING_ON => heading = true,
+                                HEADING_OFF => heading = false,
+                                _ => {}
+                            }
+                            sty = LineSpan::style_from_flags(LineSpan::pack_flags(
+                                bold, italic, heading,
+                            ));
                             j += 2;
                             continue;
                         }

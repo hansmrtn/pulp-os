@@ -41,9 +41,7 @@ enum SettingId {
     Invert,
     #[cfg(feature = "picco")]
     SwitchMode,
-    #[cfg(feature = "picco")]
     Timezone,
-    #[cfg(feature = "picco")]
     Wifi,
     Upload,
     RefreshBooks,
@@ -75,6 +73,8 @@ const ITEMS: &[SettingId] = &[
     SettingId::Theme,
     SettingId::SwapButtons,
     SettingId::Invert,
+    SettingId::Timezone,
+    SettingId::Wifi,
     SettingId::Upload,
     SettingId::RefreshBooks,
 ];
@@ -93,9 +93,7 @@ impl SettingId {
             Self::Invert => "Invert",
             #[cfg(feature = "picco")]
             Self::SwitchMode => "Switch",
-            #[cfg(feature = "picco")]
             Self::Timezone => "Timezone",
-            #[cfg(feature = "picco")]
             Self::Wifi => "Wi-Fi",
             Self::Upload => "Upload",
             Self::RefreshBooks => "Refresh Books",
@@ -105,24 +103,20 @@ impl SettingId {
     fn is_stepper(self) -> bool {
         matches!(
             self,
-            Self::SleepTimeout | Self::GhostClear | Self::BookFont | Self::UiFont | Self::Theme
-        ) || {
-            #[cfg(feature = "picco")]
-            {
-                self == Self::Timezone
-            }
-            #[cfg(feature = "x4")]
-            {
-                false
-            }
-        }
+            Self::SleepTimeout
+                | Self::GhostClear
+                | Self::BookFont
+                | Self::UiFont
+                | Self::Theme
+                | Self::Timezone
+        )
     }
 
     fn needs_full_redraw(self) -> bool {
-        matches!(self, Self::UiFont | Self::Invert) || {
+        matches!(self, Self::UiFont | Self::Invert | Self::Wifi) || {
             #[cfg(feature = "picco")]
             {
-                matches!(self, Self::AntiAlias | Self::Wifi)
+                self == Self::AntiAlias
             }
             #[cfg(feature = "x4")]
             {
@@ -132,7 +126,6 @@ impl SettingId {
     }
 }
 
-#[cfg(feature = "picco")]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum WifiEdit {
     None,
@@ -156,22 +149,15 @@ pub struct SettingsApp {
     selected: usize,
     scroll: usize,
     settings_view: SystemSettings,
-    ui_fonts: fonts::UiFonts,
     ui_font_idx: u8,
     rescan: RescanState,
     focused: bool,
     pressed: Option<(usize, i8)>,
-    #[cfg(feature = "picco")]
     wifi_ssid_view: [u8; 32],
-    #[cfg(feature = "picco")]
     wifi_ssid_len: u8,
-    #[cfg(feature = "picco")]
     wifi_edit: WifiEdit,
-    #[cfg(feature = "picco")]
     wifi_save_pending: bool,
-    #[cfg(feature = "picco")]
     wifi_sync_pending: bool,
-    #[cfg(feature = "picco")]
     keyboard: crate::apps::widgets::keyboard::Keyboard,
 }
 
@@ -187,28 +173,20 @@ impl SettingsApp {
             selected: 0,
             scroll: 0,
             settings_view: SystemSettings::defaults(),
-            ui_fonts: fonts::UiFonts::for_size(0),
             ui_font_idx: 0,
             rescan: RescanState::Idle,
             focused: !caps::HAS_TOUCH,
             pressed: None,
-            #[cfg(feature = "picco")]
             wifi_ssid_view: [0; 32],
-            #[cfg(feature = "picco")]
             wifi_ssid_len: 0,
-            #[cfg(feature = "picco")]
             wifi_edit: WifiEdit::None,
-            #[cfg(feature = "picco")]
             wifi_save_pending: false,
-            #[cfg(feature = "picco")]
             wifi_sync_pending: false,
-            #[cfg(feature = "picco")]
             keyboard: crate::apps::widgets::keyboard::Keyboard::new(),
         }
     }
 
     pub fn set_ui_font_size(&mut self, idx: u8) {
-        self.ui_fonts = fonts::UiFonts::for_size(idx);
         self.ui_font_idx = idx;
     }
 
@@ -280,11 +258,9 @@ impl SettingsApp {
             SettingId::SwitchMode => {
                 let _ = write!(buf, "{}", if s.switch_invert { "Invert" } else { "Light" });
             }
-            #[cfg(feature = "picco")]
             SettingId::Timezone => {
                 let _ = write!(buf, "UTC{:+}", s.tz_offset);
             }
-            #[cfg(feature = "picco")]
             SettingId::Wifi => {
                 if self.wifi_ssid_len > 0 {
                     let ssid =
@@ -353,7 +329,6 @@ impl SettingsApp {
             SettingId::Invert => s.inverted = !s.inverted,
             #[cfg(feature = "picco")]
             SettingId::SwitchMode => s.switch_invert = !s.switch_invert,
-            #[cfg(feature = "picco")]
             SettingId::Timezone => {
                 s.tz_offset = if up {
                     (s.tz_offset + 1).min(14)
@@ -361,7 +336,6 @@ impl SettingsApp {
                     (s.tz_offset - 1).max(-12)
                 };
             }
-            #[cfg(feature = "picco")]
             SettingId::Wifi => {
                 let cur = shared.settings.wifi_config().ssid();
                 self.keyboard.open(
@@ -395,7 +369,6 @@ impl SettingsApp {
         ITEMS.iter().position(|&id| id == SettingId::RefreshBooks)
     }
 
-    #[cfg(feature = "picco")]
     fn sync_wifi_view(&mut self, shared: &AppServices) {
         let s = shared.settings.wifi_config().ssid().as_bytes();
         let n = s.len().min(self.wifi_ssid_view.len());
@@ -403,18 +376,66 @@ impl SettingsApp {
         self.wifi_ssid_len = n as u8;
     }
 
-    #[cfg(feature = "picco")]
     pub fn has_wifi_sync_request(&self) -> bool {
         self.wifi_sync_pending
     }
 
-    #[cfg(feature = "picco")]
     pub fn take_wifi_sync_request(&mut self) -> bool {
         core::mem::take(&mut self.wifi_sync_pending)
     }
 
+    fn handle_keyboard_event(
+        &mut self,
+        ev: crate::apps::widgets::keyboard::KeyboardEvent,
+        ctx: &mut AppContext,
+        shared: &mut AppServices,
+    ) {
+        use crate::apps::widgets::keyboard::KeyboardEvent;
+        match ev {
+            KeyboardEvent::None => {}
+            KeyboardEvent::Changed(region) => ctx.mark_dirty(region),
+            KeyboardEvent::Cancel => {
+                self.wifi_edit = WifiEdit::None;
+                ctx.mark_dirty(Region::new(0, 0, SCREEN_W, SCREEN_H));
+            }
+            KeyboardEvent::Done => match self.wifi_edit {
+                WifiEdit::Ssid => {
+                    shared
+                        .settings
+                        .wifi_config_mut()
+                        .set_ssid(self.keyboard.bytes());
+                    shared.settings.mark_dirty();
+                    self.sync_wifi_view(shared);
+                    let cur_pass = shared.settings.wifi_config().password();
+                    self.keyboard.open(
+                        "Wi-Fi Password",
+                        "Save",
+                        cur_pass,
+                        crate::state::settings::WIFI_PASS_CAP,
+                    );
+                    self.wifi_edit = WifiEdit::Password;
+                    ctx.mark_dirty(Region::new(0, 0, SCREEN_W, SCREEN_H));
+                }
+                WifiEdit::Password => {
+                    shared
+                        .settings
+                        .wifi_config_mut()
+                        .set_pass(self.keyboard.bytes());
+                    shared.settings.mark_dirty();
+                    self.wifi_save_pending = true;
+                    self.keyboard.close();
+                    self.wifi_edit = WifiEdit::None;
+                    ctx.mark_dirty(Region::new(0, 0, SCREEN_W, SCREEN_H));
+                }
+                WifiEdit::None => {
+                    self.keyboard.close();
+                    ctx.mark_dirty(Region::new(0, 0, SCREEN_W, SCREEN_H));
+                }
+            },
+        }
+    }
+
     fn draw_list(&self, strip: &mut StripBuffer) {
-        #[cfg(feature = "picco")]
         if self.keyboard.is_active() {
             self.keyboard.draw(strip, self.ui_font_idx);
             return;
@@ -494,13 +515,10 @@ impl App<AppId> for SettingsApp {
         self.rescan = RescanState::Idle;
         self.focused = !caps::HAS_TOUCH;
         self.pressed = None;
-        #[cfg(feature = "picco")]
-        {
-            self.wifi_edit = WifiEdit::None;
-            self.wifi_save_pending = false;
-            self.keyboard.close();
-            self.sync_wifi_view(shared);
-        }
+        self.wifi_edit = WifiEdit::None;
+        self.wifi_save_pending = false;
+        self.keyboard.close();
+        self.sync_wifi_view(shared);
         self.settings_view = *shared.settings.system_settings();
         ctx.mark_dirty(Region::new(
             0,
@@ -513,11 +531,8 @@ impl App<AppId> for SettingsApp {
     fn on_exit(&mut self, _shared: &mut AppServices) {
         self.rescan = RescanState::Idle;
         self.pressed = None;
-        #[cfg(feature = "picco")]
-        {
-            self.wifi_edit = WifiEdit::None;
-            self.keyboard.close();
-        }
+        self.wifi_edit = WifiEdit::None;
+        self.keyboard.close();
     }
 
     fn on_resume(
@@ -541,7 +556,6 @@ impl App<AppId> for SettingsApp {
         shared: &mut AppServices,
         k: &mut KernelHandle<'_>,
     ) {
-        #[cfg(feature = "picco")]
         if self.wifi_save_pending {
             self.wifi_save_pending = false;
             let _ = shared.settings.save_if_dirty(k);
@@ -612,22 +626,18 @@ impl App<AppId> for SettingsApp {
         ctx: &mut AppContext,
         shared: &mut AppServices,
     ) -> Transition {
+        if self.keyboard.is_active() {
+            let ev = self.keyboard.on_action(event);
+            self.handle_keyboard_event(ev, ctx, shared);
+            return Transition::None;
+        }
         if matches!(event, ActionEvent::Press(Action::Next | Action::Prev)) {
             self.focused = true;
         }
         let vis = self.visible_items();
 
         match event {
-            ActionEvent::Press(Action::Back) => {
-                #[cfg(feature = "picco")]
-                if self.keyboard.is_active() {
-                    self.keyboard.close();
-                    self.wifi_edit = WifiEdit::None;
-                    ctx.mark_dirty(Region::new(0, 0, SCREEN_W, SCREEN_H));
-                    return Transition::None;
-                }
-                Transition::Pop
-            }
+            ActionEvent::Press(Action::Back) => Transition::Pop,
             ActionEvent::LongPress(Action::Back) => Transition::Home,
 
             ActionEvent::Press(Action::Next) | ActionEvent::Press(Action::Prev) => {
@@ -699,49 +709,8 @@ impl App<AppId> for SettingsApp {
         shared: &mut AppServices,
     ) -> Transition {
         if self.keyboard.is_active() {
-            use crate::apps::widgets::keyboard::KeyboardEvent;
-            match self.keyboard.on_tap(x, y) {
-                KeyboardEvent::None => {}
-                KeyboardEvent::Changed(region) => ctx.mark_dirty(region),
-                KeyboardEvent::Cancel => {
-                    self.wifi_edit = WifiEdit::None;
-                    ctx.mark_dirty(Region::new(0, 0, SCREEN_W, SCREEN_H));
-                }
-                KeyboardEvent::Done => match self.wifi_edit {
-                    WifiEdit::Ssid => {
-                        shared
-                            .settings
-                            .wifi_config_mut()
-                            .set_ssid(self.keyboard.bytes());
-                        shared.settings.mark_dirty();
-                        self.sync_wifi_view(shared);
-                        let cur_pass = shared.settings.wifi_config().password();
-                        self.keyboard.open(
-                            "Wi-Fi Password",
-                            "Save",
-                            cur_pass,
-                            crate::state::settings::WIFI_PASS_CAP,
-                        );
-                        self.wifi_edit = WifiEdit::Password;
-                        ctx.mark_dirty(Region::new(0, 0, SCREEN_W, SCREEN_H));
-                    }
-                    WifiEdit::Password => {
-                        shared
-                            .settings
-                            .wifi_config_mut()
-                            .set_pass(self.keyboard.bytes());
-                        shared.settings.mark_dirty();
-                        self.wifi_save_pending = true;
-                        self.keyboard.close();
-                        self.wifi_edit = WifiEdit::None;
-                        ctx.mark_dirty(Region::new(0, 0, SCREEN_W, SCREEN_H));
-                    }
-                    WifiEdit::None => {
-                        self.keyboard.close();
-                        ctx.mark_dirty(Region::new(0, 0, SCREEN_W, SCREEN_H));
-                    }
-                },
-            }
+            let ev = self.keyboard.on_tap(x, y);
+            self.handle_keyboard_event(ev, ctx, shared);
             return Transition::None;
         }
         self.focused = false;

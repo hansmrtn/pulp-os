@@ -60,11 +60,37 @@ pub fn power_button_is_low() -> bool {
     })
 }
 
+const X4_CLOCK_MAGIC: u32 = 0x5043_4C4B; // "PCLK"
+
+#[unsafe(link_section = ".rtc_fast.persistent")]
+static mut X4_CLOCK_VALID: u32 = 0;
+
 pub struct InputHw {
     pub adc: Adc<'static, ADC1<'static>, Blocking>,
     pub row1: AdcPin<GPIO1<'static>, ADC1<'static>, AdcCalCurve<ADC1<'static>>>,
     pub row2: AdcPin<GPIO2<'static>, ADC1<'static>, AdcCalCurve<ADC1<'static>>>,
     pub battery: AdcPin<GPIO0<'static>, ADC1<'static>, AdcCalCurve<ADC1<'static>>>,
+    rtc: esp_hal::rtc_cntl::Rtc<'static>,
+}
+
+impl InputHw {
+    pub fn read_clock_utc(&mut self) -> Option<crate::drivers::rtc_clock::ClockTime> {
+        let valid = unsafe { core::ptr::read_volatile(core::ptr::addr_of!(X4_CLOCK_VALID)) };
+        if valid != X4_CLOCK_MAGIC {
+            return None;
+        }
+        let secs = self.rtc.current_time_us() / 1_000_000;
+        let utc = crate::drivers::rtc_clock::unix_to_utc(secs);
+        (2024..=2099).contains(&utc.year).then_some(utc)
+    }
+
+    pub fn write_clock_utc(&mut self, time: crate::drivers::rtc_clock::ClockTime) {
+        self.rtc
+            .set_current_time_us(time.to_unix_secs().saturating_mul(1_000_000));
+        unsafe {
+            core::ptr::write_volatile(core::ptr::addr_of_mut!(X4_CLOCK_VALID), X4_CLOCK_MAGIC);
+        }
+    }
 }
 
 pub struct DisplayHw {
@@ -155,11 +181,15 @@ impl Board {
         });
         info!("power button: GPIO3 interrupt armed (FallingEdge)");
 
+        // Safety: LPWR is only used here until power_down() halts the CPU.
+        let rtc = esp_hal::rtc_cntl::Rtc::new(unsafe { p.LPWR.clone_unchecked() });
+
         InputHw {
             adc,
             row1,
             row2,
             battery,
+            rtc,
         }
     }
 

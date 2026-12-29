@@ -21,6 +21,12 @@ pub struct SessionData {
     pub reader_font_size: u8,
 }
 
+impl Default for SessionData {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl SessionData {
     pub const fn new() -> Self {
         Self {

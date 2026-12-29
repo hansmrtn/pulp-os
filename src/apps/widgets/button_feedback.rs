@@ -7,10 +7,10 @@
 
 use embedded_graphics::{pixelcolor::BinaryColor, prelude::*, primitives::PrimitiveStyle};
 
+use crate::board::SCREEN_H;
 use crate::board::action::{Action, ButtonMapper};
 use crate::board::button::Button;
-use crate::board::layout::{CX_BACK, CX_CONFIRM, CX_LEFT, CX_RIGHT, CY_VOL_DOWN, CY_VOL_UP};
-use crate::board::{SCREEN_H, SCREEN_W};
+use crate::board::layout::{CX_BACK, CX_CONFIRM, CX_LEFT, CX_RIGHT};
 use crate::drivers::strip::StripBuffer;
 use crate::fonts::bitmap::BitmapFont;
 use crate::fonts::font_data;
@@ -18,77 +18,24 @@ use crate::ui::{Alignment, Region};
 
 const TAB_W: u16 = 60;
 const TAB_H: u16 = 22;
+const BOTTOM_INSET: u16 = 4;
 
 pub const BUTTON_BAR_H: u16 = TAB_H + BOTTOM_INSET;
 
-const RIDGE_W: u16 = 22;
-const RIDGE_H: u16 = 36;
-
-const NUM_BUMPS: usize = 6;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Edge {
-    Bottom,
-    Right,
-}
-
-#[derive(Clone, Copy)]
-struct BumpDef {
-    button: Button,
-    edge: Edge,
-    center: u16, // x for bottom edge; y for right edge
-}
-
-const BUMPS: [BumpDef; NUM_BUMPS] = [
-    BumpDef {
-        button: Button::Back,
-        edge: Edge::Bottom,
-        center: CX_BACK,
-    },
-    BumpDef {
-        button: Button::Confirm,
-        edge: Edge::Bottom,
-        center: CX_CONFIRM,
-    },
-    BumpDef {
-        button: Button::Left,
-        edge: Edge::Bottom,
-        center: CX_LEFT,
-    },
-    BumpDef {
-        button: Button::Right,
-        edge: Edge::Bottom,
-        center: CX_RIGHT,
-    },
-    BumpDef {
-        button: Button::VolUp,
-        edge: Edge::Right,
-        center: CY_VOL_UP,
-    },
-    BumpDef {
-        button: Button::VolDown,
-        edge: Edge::Right,
-        center: CY_VOL_DOWN,
-    },
+const BOTTOM_BUMPS: [(Button, u16); 4] = [
+    (Button::Back, CX_BACK),
+    (Button::Confirm, CX_CONFIRM),
+    (Button::Left, CX_LEFT),
+    (Button::Right, CX_RIGHT),
 ];
 
-const BOTTOM_INSET: u16 = 4;
-
-fn bump_region(def: &BumpDef) -> Region {
-    match def.edge {
-        Edge::Bottom => Region::new(
-            def.center.saturating_sub(TAB_W / 2),
-            SCREEN_H - TAB_H - BOTTOM_INSET,
-            TAB_W,
-            TAB_H,
-        ),
-        Edge::Right => Region::new(
-            SCREEN_W - RIDGE_W,
-            def.center.saturating_sub(RIDGE_H / 2),
-            RIDGE_W,
-            RIDGE_H,
-        ),
-    }
+fn bump_region(center_x: u16) -> Region {
+    Region::new(
+        center_x.saturating_sub(TAB_W / 2),
+        SCREEN_H - TAB_H - BOTTOM_INSET,
+        TAB_W,
+        TAB_H,
+    )
 }
 
 fn action_label(action: Action) -> &'static str {
@@ -137,21 +84,11 @@ impl ButtonFeedback {
 
     pub fn draw(&self, strip: &mut StripBuffer) {
         let font = self.font.unwrap_or(&font_data::REGULAR_BODY_SMALL);
-        let mapper = if self.swap {
-            let mut m = ButtonMapper::new();
-            m.set_swap(true);
-            m
-        } else {
-            ButtonMapper::new()
-        };
+        let mut mapper = ButtonMapper::new();
+        mapper.set_swap(self.swap);
 
-        for def in BUMPS.iter() {
-            if def.edge != Edge::Bottom {
-                continue;
-            }
-
-            let r = bump_region(def);
-
+        for &(button, center_x) in &BOTTOM_BUMPS {
+            let r = bump_region(center_x);
             if !r.intersects(strip.logical_window()) {
                 continue;
             }
@@ -161,12 +98,7 @@ impl ButtonFeedback {
                 .draw(strip)
                 .unwrap();
 
-            let action = mapper.map_button(def.button);
-            let label = action_label(action);
-            if label.is_empty() {
-                continue;
-            }
-
+            let label = action_label(mapper.map_button(button));
             font.draw_aligned(strip, r, label, Alignment::Center, BinaryColor::On);
         }
     }

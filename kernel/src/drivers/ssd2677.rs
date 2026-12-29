@@ -1,10 +1,7 @@
 // SE0400NQW47 panel. The whole old/new frame is sent on every update; what each
 // pixel does is decided in ssd2677_pixels.rs. Nothing here panics: a failed
 // transfer or a stuck BUSY line marks the panel for recovery and a full redraw.
-use super::{
-    ssd1677::{BUSY_TIMEOUT_MS, HEIGHT, RenderState, Rotation, WIDTH},
-    strip::{STRIP_COUNT, StripBuffer},
-};
+use super::strip::{BUSY_TIMEOUT_MS, HEIGHT, RenderState, STRIP_COUNT, StripBuffer, WIDTH};
 use embassy_time::{Duration, Timer, with_timeout};
 use embedded_graphics_core::geometry::{OriginDimensions, Size};
 use embedded_hal::{
@@ -229,7 +226,7 @@ where
         let mut packed = [0u8; CHUNK * 2];
         let mut changed_bytes = 0;
         for i in 0..STRIP_COUNT {
-            strip.begin_strip(Rotation::Deg270, i);
+            strip.begin_strip(i);
             draw(strip);
             let offset = i as usize * strip.data().len();
             for (n, chunk) in strip.data().chunks(CHUNK).enumerate() {
@@ -328,6 +325,9 @@ where
             return None;
         }
         let changed = self.write_frame(strip, draw, false)?;
+        if changed == 0 && !self.frame.gray_pending() {
+            return None;
+        }
         self.keep_power =
             use_fast_feedback(w as u32 * h as u32, changed, self.frame.gray_pending());
         let waveform = if self.keep_power {

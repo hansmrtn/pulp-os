@@ -50,6 +50,18 @@ pub fn button(
     text_fg(strip, rect, label, font, Alignment::Center, foreground);
 }
 
+#[cfg(feature = "picco")]
+pub fn home_bar(strip: &mut StripBuffer) {
+    use embedded_graphics::primitives::{CornerRadii, RoundedRectangle};
+    const BAR: Region = Region::new(204, 786, 72, 3);
+    if !BAR.intersects(strip.logical_window()) {
+        return;
+    }
+    let _ = RoundedRectangle::new(BAR.to_rect(), CornerRadii::new(Size::new(1, 1)))
+        .into_styled(PrimitiveStyle::with_fill(BinaryColor::On))
+        .draw(strip);
+}
+
 pub fn rule(strip: &mut StripBuffer, x: u16, y: u16, width: u16) {
     fill(strip, Region::new(x, y, width, 1));
 }

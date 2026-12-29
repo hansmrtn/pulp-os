@@ -151,32 +151,22 @@ impl BookMarks {
 
     pub fn load(&mut self, k: &mut KernelHandle<'_>, dir: &str) {
         self.count = 0;
-        let Ok(size) = k.file_size_app_subdir(dir, MARKS_FILE) else {
+        let mut buf = [0u8; HEADER_LEN + MAX_MARKS * REC_LEN];
+        let Ok(read_len) = k.read_app_subdir_chunk(dir, MARKS_FILE, 0, &mut buf) else {
             return;
         };
-        if (size as usize) < HEADER_LEN {
+        if read_len < HEADER_LEN || buf[0..4] != MAGIC {
             return;
         }
-        let mut hdr = [0u8; HEADER_LEN];
-        if k.read_app_subdir_chunk(dir, MARKS_FILE, 0, &mut hdr).ok() != Some(HEADER_LEN) {
+        let n = (buf[4] as usize).min(MAX_MARKS);
+        if read_len < HEADER_LEN + n * REC_LEN {
             return;
         }
-        if hdr[0..4] != MAGIC {
-            return;
+        for (i, slot) in self.items.iter_mut().enumerate().take(n) {
+            let off = HEADER_LEN + i * REC_LEN;
+            *slot = PageMark::decode(&buf[off..off + REC_LEN]);
         }
-        let n = (hdr[4] as usize).min(MAX_MARKS);
-        if (size as usize) < HEADER_LEN + n * REC_LEN {
-            return;
-        }
-        let mut rec = [0u8; REC_LEN];
-        for i in 0..n {
-            let off = (HEADER_LEN + i * REC_LEN) as u32;
-            if k.read_app_subdir_chunk(dir, MARKS_FILE, off, &mut rec).ok() != Some(REC_LEN) {
-                break;
-            }
-            self.items[self.count] = PageMark::decode(&rec);
-            self.count += 1;
-        }
+        self.count = n;
     }
 
     pub fn save(&self, k: &mut KernelHandle<'_>, dir: &str) {
@@ -184,9 +174,9 @@ impl BookMarks {
         let mut buf = [0u8; HEADER_LEN + MAX_MARKS * REC_LEN];
         buf[0..4].copy_from_slice(&MAGIC);
         buf[4] = self.count as u8;
-        for i in 0..self.count {
+        for (i, item) in self.items[..self.count].iter().enumerate() {
             let off = HEADER_LEN + i * REC_LEN;
-            buf[off..off + REC_LEN].copy_from_slice(&self.items[i].encode());
+            buf[off..off + REC_LEN].copy_from_slice(&item.encode());
         }
         let _ = k.write_app_subdir(dir, MARKS_FILE, &buf[..HEADER_LEN + self.count * REC_LEN]);
     }

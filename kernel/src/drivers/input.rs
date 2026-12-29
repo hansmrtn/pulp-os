@@ -25,35 +25,41 @@ pub use super::input_event::Event;
 
 struct EventQueue {
     buf: [Option<Event>; 4],
+    head: usize,
+    len: usize,
 }
 
 impl EventQueue {
     const fn new() -> Self {
-        Self { buf: [None; 4] }
+        Self {
+            buf: [None; 4],
+            head: 0,
+            len: 0,
+        }
     }
 
     fn push(&mut self, ev: Event) {
-        for slot in self.buf.iter_mut() {
-            if slot.is_none() {
-                *slot = Some(ev);
-                return;
-            }
+        if self.len >= self.buf.len() {
+            log::warn!("input: local queue full, dropping {:?}", ev);
+            return;
         }
-
-        log::warn!("input: local queue full, dropping {:?}", ev);
+        let tail = (self.head + self.len) % self.buf.len();
+        self.buf[tail] = Some(ev);
+        self.len += 1;
     }
 
     fn pop(&mut self) -> Option<Event> {
-        for slot in self.buf.iter_mut() {
-            if let Some(ev) = slot.take() {
-                return Some(ev);
-            }
+        if self.len == 0 {
+            return None;
         }
-        None
+        let ev = self.buf[self.head].take();
+        self.head = (self.head + 1) % self.buf.len();
+        self.len -= 1;
+        ev
     }
 
     fn is_empty(&self) -> bool {
-        self.buf.iter().all(|s| s.is_none())
+        self.len == 0
     }
 }
 
@@ -221,12 +227,10 @@ impl InputDriver {
         self.hw.set_switch_inverts(inverts);
     }
 
-    #[cfg(feature = "picco")]
     pub fn read_clock_utc(&mut self) -> Option<super::rtc_clock::ClockTime> {
         self.hw.read_clock_utc()
     }
 
-    #[cfg(feature = "picco")]
     pub fn write_clock_utc(&mut self, time: super::rtc_clock::ClockTime) {
         self.hw.write_clock_utc(time);
     }

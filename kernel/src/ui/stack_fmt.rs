@@ -37,9 +37,8 @@ impl<const N: usize> StackFmt<N> {
 
 impl<const N: usize> core::fmt::Write for StackFmt<N> {
     fn write_str(&mut self, s: &str) -> core::fmt::Result {
-        let bytes = s.as_bytes();
-        let n = bytes.len().min(N - self.len);
-        self.buf[self.len..self.len + n].copy_from_slice(&bytes[..n]);
+        let n = crate::util::utf8_truncate(s, N - self.len);
+        self.buf[self.len..self.len + n].copy_from_slice(&s.as_bytes()[..n]);
         self.len += n;
         Ok(())
     }
@@ -74,10 +73,8 @@ impl<'a> BorrowedFmt<'a> {
 
 impl core::fmt::Write for BorrowedFmt<'_> {
     fn write_str(&mut self, s: &str) -> core::fmt::Result {
-        let bytes = s.as_bytes();
-        let room = self.buf.len() - self.pos;
-        let n = bytes.len().min(room);
-        self.buf[self.pos..self.pos + n].copy_from_slice(&bytes[..n]);
+        let n = crate::util::utf8_truncate(s, self.buf.len() - self.pos);
+        self.buf[self.pos..self.pos + n].copy_from_slice(&s.as_bytes()[..n]);
         self.pos += n;
         Ok(())
     }

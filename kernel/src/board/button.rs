@@ -32,9 +32,11 @@ impl core::fmt::Display for Button {
     }
 }
 
+#[cfg(feature = "x4")]
 pub const DEFAULT_TOLERANCE: u16 = 150;
 
 // (center_mv, tolerance_mv, button)
+#[cfg(feature = "x4")]
 pub const ROW1_THRESHOLDS: &[(u16, u16, Button)] = &[
     (3, 50, Button::Right),
     (1113, DEFAULT_TOLERANCE, Button::Left),
@@ -42,11 +44,13 @@ pub const ROW1_THRESHOLDS: &[(u16, u16, Button)] = &[
     (2556, DEFAULT_TOLERANCE, Button::Back),
 ];
 
+#[cfg(feature = "x4")]
 pub const ROW2_THRESHOLDS: &[(u16, u16, Button)] = &[
     (3, 50, Button::VolDown),
     (1659, DEFAULT_TOLERANCE, Button::VolUp),
 ];
 
+#[cfg(feature = "x4")]
 pub fn decode_ladder(mv: u16, thresholds: &[(u16, u16, Button)]) -> Option<Button> {
     for &(center, tolerance, button) in thresholds {
         let low = center.saturating_sub(tolerance);

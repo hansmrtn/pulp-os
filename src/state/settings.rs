@@ -70,6 +70,7 @@ pub struct SystemSettings {
     pub reading_theme: u8,
     pub swap_buttons: bool,
     pub inverted: bool,
+    pub tz_offset: i8,
     #[cfg(feature = "picco")]
     pub brightness: u8,
     #[cfg(feature = "picco")]
@@ -78,8 +79,6 @@ pub struct SystemSettings {
     pub anti_alias: bool,
     #[cfg(feature = "picco")]
     pub switch_invert: bool,
-    #[cfg(feature = "picco")]
-    pub tz_offset: i8,
 }
 
 impl Default for SystemSettings {
@@ -98,6 +97,7 @@ impl SystemSettings {
             reading_theme: DEFAULT_READING_THEME,
             swap_buttons: false,
             inverted: false,
+            tz_offset: -8,
             #[cfg(feature = "picco")]
             brightness: 50,
             #[cfg(feature = "picco")]
@@ -106,8 +106,6 @@ impl SystemSettings {
             anti_alias: false,
             #[cfg(feature = "picco")]
             switch_invert: false,
-            #[cfg(feature = "picco")]
-            tz_offset: -8,
         }
     }
 
@@ -123,11 +121,11 @@ impl SystemSettings {
         self.book_font_size_idx = self.book_font_size_idx.min(max_font);
         self.ui_font_size_idx = self.ui_font_size_idx.min(max_font);
         self.reading_theme = self.reading_theme.min(NUM_READING_THEMES - 1);
+        self.tz_offset = self.tz_offset.clamp(-12, 14);
         #[cfg(feature = "picco")]
         {
             self.brightness = self.brightness.min(100);
             self.warmth = self.warmth.min(100);
-            self.tz_offset = self.tz_offset.clamp(-12, 14);
         }
     }
 
@@ -296,22 +294,22 @@ fn apply_setting(key: &[u8], val: &[u8], s: &mut SystemSettings, w: &mut WifiCon
         }
         b"ghost_clear" => {
             if let Some(v) = parse_u16(val) {
-                s.ghost_clear_every = v as u8;
+                s.ghost_clear_every = v.min(u8::MAX as u16) as u8;
             }
         }
         b"book_font" => {
             if let Some(v) = parse_u16(val) {
-                s.book_font_size_idx = v as u8;
+                s.book_font_size_idx = v.min(u8::MAX as u16) as u8;
             }
         }
         b"ui_font" => {
             if let Some(v) = parse_u16(val) {
-                s.ui_font_size_idx = v as u8;
+                s.ui_font_size_idx = v.min(u8::MAX as u16) as u8;
             }
         }
         b"reading_theme" => {
             if let Some(v) = parse_u16(val) {
-                s.reading_theme = v as u8;
+                s.reading_theme = v.min(u8::MAX as u16) as u8;
             }
         }
         b"swap_buttons" => {
@@ -320,11 +318,6 @@ fn apply_setting(key: &[u8], val: &[u8], s: &mut SystemSettings, w: &mut WifiCon
         b"inverted" => {
             s.inverted = val == b"1" || val == b"true";
         }
-        #[cfg(feature = "picco")]
-        b"anti_alias" => s.anti_alias = val == b"1" || val == b"true",
-        #[cfg(feature = "picco")]
-        b"switch_invert" => s.switch_invert = val == b"1" || val == b"true",
-        #[cfg(feature = "picco")]
         b"tz_offset" => {
             if let Some(neg) = val.strip_prefix(b"-") {
                 if let Some(v) = parse_u16(neg) {
@@ -334,6 +327,10 @@ fn apply_setting(key: &[u8], val: &[u8], s: &mut SystemSettings, w: &mut WifiCon
                 s.tz_offset = (v as i16).clamp(-12, 14) as i8;
             }
         }
+        #[cfg(feature = "picco")]
+        b"anti_alias" => s.anti_alias = val == b"1" || val == b"true",
+        #[cfg(feature = "picco")]
+        b"switch_invert" => s.switch_invert = val == b"1" || val == b"true",
         #[cfg(feature = "picco")]
         b"brightness" => {
             if let Some(v) = parse_u16(val) {
@@ -432,6 +429,14 @@ pub fn write_settings_txt(s: &SystemSettings, w: &WifiConfig, buf: &mut [u8]) ->
     wr.put(b"\n# control settings\n");
     wr.kv_num(b"swap_buttons", if s.swap_buttons { 1 } else { 0 });
     wr.kv_num(b"inverted", u16::from(s.inverted));
+    wr.put(b"tz_offset=");
+    if s.tz_offset < 0 {
+        wr.put(b"-");
+        wr.put_u16((-s.tz_offset) as u16);
+    } else {
+        wr.put_u16(s.tz_offset as u16);
+    }
+    wr.put(b"\n");
 
     #[cfg(feature = "picco")]
     {
@@ -440,14 +445,6 @@ pub fn write_settings_txt(s: &SystemSettings, w: &WifiConfig, buf: &mut [u8]) ->
         wr.kv_num(b"warmth", s.warmth as u16);
         wr.kv_num(b"anti_alias", u16::from(s.anti_alias));
         wr.kv_num(b"switch_invert", u16::from(s.switch_invert));
-        wr.put(b"tz_offset=");
-        if s.tz_offset < 0 {
-            wr.put(b"-");
-            wr.put_u16((-s.tz_offset) as u16);
-        } else {
-            wr.put_u16(s.tz_offset as u16);
-        }
-        wr.put(b"\n");
     }
 
     wr.put(b"\n# wifi credentials for upload mode\n");

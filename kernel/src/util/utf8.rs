@@ -3,6 +3,16 @@
 // provides both iterator-based and single-char decoding interfaces
 // for processing UTF-8 byte slices without std::str
 
+// return the largest valid UTF-8 char boundary in `s` that is <= `max_bytes`
+#[inline]
+pub fn utf8_truncate(s: &str, max_bytes: usize) -> usize {
+    let mut n = s.len().min(max_bytes);
+    while n > 0 && !s.is_char_boundary(n) {
+        n -= 1;
+    }
+    n
+}
+
 // decode one UTF-8 character at buf[pos]
 // returns (char, byte_length); malformed sequences yield '\u{FFFD}'
 // panics if pos >= buf.len()

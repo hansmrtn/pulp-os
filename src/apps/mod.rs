@@ -5,7 +5,7 @@
 use crate::board::action::ActionEvent;
 use crate::drivers::strip::StripBuffer;
 use crate::kernel::KernelHandle;
-use crate::kernel::app::{AppIdType, QuickAction};
+use crate::kernel::app::AppIdType;
 use crate::state::AppServices;
 
 pub mod covers;
@@ -19,11 +19,6 @@ pub mod settings;
 pub mod upload;
 
 pub const RECENT_FILE: &str = "RECENT";
-
-#[derive(Debug, Clone, Copy)]
-pub enum PendingSetting {
-    BookFontSize(u8),
-}
 
 #[allow(async_fn_in_trait)]
 pub trait App<Id> {
@@ -73,21 +68,6 @@ pub trait App<Id> {
     #[cfg(feature = "picco")]
     fn clear_touch_press(&mut self, _ctx: &mut AppContext) {}
 
-    fn quick_actions(&self) -> &[QuickAction] {
-        &[]
-    }
-
-    fn on_quick_trigger(&mut self, _id: u8, _ctx: &mut AppContext, _shared: &mut AppServices) {}
-
-    fn on_quick_cycle_update(
-        &mut self,
-        _id: u8,
-        _value: u8,
-        _ctx: &mut AppContext,
-        _shared: &mut AppServices,
-    ) {
-    }
-
     fn draw(&self, strip: &mut StripBuffer);
 
     async fn background(
@@ -96,10 +76,6 @@ pub trait App<Id> {
         _shared: &mut AppServices,
         _k: &mut KernelHandle<'_>,
     ) {
-    }
-
-    fn pending_setting(&self) -> Option<PendingSetting> {
-        None
     }
 
     fn save_state(&self, _shared: &mut AppServices) {}
@@ -151,7 +127,4 @@ pub type Launcher = crate::kernel::app::Launcher<AppId>;
 pub use crate::kernel::app::{AppContext, Redraw};
 
 // unified error types
-pub use crate::kernel::{Error, ErrorKind, Result, ResultExt};
-
-// backward-compatible alias
-pub use crate::kernel::StorageError;
+pub use crate::kernel::{Error, ErrorKind, Result};

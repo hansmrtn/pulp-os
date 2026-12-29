@@ -51,7 +51,7 @@ pub struct BitmapFont {
     pub glyphs: &'static [BitmapGlyph; GLYPH_COUNT], // ascii, indexed by (ch - FIRST_CHAR)
     pub bitmaps: &'static [u8],                      // packed 1-bit data for ascii
 
-    pub ext_codepoints: &'static [u32], // sorted extended unicode codepoints
+    pub ext_codepoints: &'static [u16], // sorted extended unicode codepoints
     pub ext_glyphs: &'static [BitmapGlyph], // parallel to ext_codepoints
     pub ext_bitmaps: &'static [u8],     // packed 1-bit data for extended
     #[cfg(feature = "picco")]
@@ -104,7 +104,9 @@ impl BitmapFont {
         }
 
         // extended unicode: binary search
-        if let Ok(idx) = self.ext_codepoints.binary_search(&code) {
+        if let Ok(cp) = u16::try_from(code)
+            && let Ok(idx) = self.ext_codepoints.binary_search(&cp)
+        {
             return ResolvedGlyph {
                 glyph: &self.ext_glyphs[idx],
                 bitmaps: self.ext_bitmaps,
@@ -255,7 +257,6 @@ fn blit_glyph(
 #[cfg(all(test, feature = "picco"))]
 mod tests {
     use super::*;
-    use crate::drivers::ssd1677::Rotation;
 
     #[test]
     fn smoothing_changes_rendered_edges_without_moving_text_in_any_style_or_size() {
@@ -269,7 +270,7 @@ mod tests {
             ] {
                 let font = set.font(style);
                 let mut strip = StripBuffer::new();
-                strip.begin_window(Rotation::Deg0, 0, 0, 800, 40);
+                strip.begin_strip(11);
                 let normal_end = font.draw_str(
                     &mut strip,
                     "Reading: caf\u{00e9}, \u{2014} quietly.",
@@ -277,7 +278,7 @@ mod tests {
                     font.ascent as i32,
                 );
                 let normal = alloc::vec::Vec::from(strip.data());
-                strip.begin_window(Rotation::Deg0, 0, 0, 800, 40);
+                strip.begin_strip(11);
                 strip.set_antialias(true);
                 let smooth_end = font.draw_str(
                     &mut strip,

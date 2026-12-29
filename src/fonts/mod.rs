@@ -88,10 +88,9 @@ pub fn body_font(idx: u8) -> &'static BitmapFont {
     font_by_idx(&BODY_FONTS, idx)
 }
 
-// chrome font (button labels, quick-menu items, loading text)
-// always the XSmall body font, compact for UI chrome
+// chrome font (button labels, status bar, control tiles, loading text)
 pub fn chrome_font() -> &'static BitmapFont {
-    &font_data::REGULAR_BODY_XSMALL
+    &font_data::REGULAR_CHROME
 }
 
 pub fn heading_font(idx: u8) -> &'static BitmapFont {

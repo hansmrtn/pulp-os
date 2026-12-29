@@ -8,13 +8,11 @@ use crate::apps::files::FilesApp;
 use crate::apps::home::HomeApp;
 use crate::apps::reader::ReaderApp;
 use crate::apps::settings::SettingsApp;
-use crate::apps::{App, AppContext, AppId, Launcher, PendingSetting, Redraw, Transition};
+use crate::apps::{App, AppContext, AppId, Launcher, Redraw, Transition};
 use esp_hal::delay::Delay;
 
 #[cfg(feature = "x4")]
 use crate::apps::widgets::ButtonFeedback;
-use crate::apps::widgets::QuickMenu;
-use crate::apps::widgets::quick_menu::{MAX_APP_ACTIONS, QuickMenuResult};
 use crate::board::action::{Action, ActionEvent, ButtonMapper};
 use crate::board::{Epd, SCREEN_H, SCREEN_W};
 use crate::drivers::input::Event;
@@ -104,7 +102,6 @@ pub struct AppManager {
     pub reader: &'static mut ReaderApp,
     pub settings: &'static mut SettingsApp,
 
-    pub quick_menu: &'static mut QuickMenu,
     #[cfg(feature = "x4")]
     pub bumps: &'static mut ButtonFeedback,
 
@@ -112,10 +109,9 @@ pub struct AppManager {
     controls: crate::apps::widgets::control_input::ControlPanel,
     sleep_requested: bool,
     controls_save_pending: bool,
+    battery: crate::apps::widgets::battery_status::BatteryStatus,
     #[cfg(feature = "picco")]
     book_options: crate::apps::widgets::book_options::BookOptions,
-    #[cfg(feature = "picco")]
-    battery: crate::apps::widgets::battery_status::BatteryStatus,
     #[cfg(feature = "picco")]
     back_pressed: bool,
     #[cfg(feature = "picco")]
@@ -137,7 +133,6 @@ impl AppManager {
         files: &'static mut FilesApp,
         reader: &'static mut ReaderApp,
         settings: &'static mut SettingsApp,
-        quick_menu: &'static mut QuickMenu,
         #[cfg(feature = "x4")] bumps: &'static mut ButtonFeedback,
         mapper: ButtonMapper,
     ) -> Self {
@@ -148,17 +143,15 @@ impl AppManager {
             files,
             reader,
             settings,
-            quick_menu,
             #[cfg(feature = "x4")]
             bumps,
             mapper,
             controls: Default::default(),
             sleep_requested: false,
             controls_save_pending: false,
+            battery: Default::default(),
             #[cfg(feature = "picco")]
             book_options: Default::default(),
-            #[cfg(feature = "picco")]
-            battery: Default::default(),
             #[cfg(feature = "picco")]
             back_pressed: false,
             #[cfg(feature = "picco")]
@@ -211,6 +204,9 @@ impl AppManager {
         self.sync_button_config();
         #[cfg(feature = "picco")]
         self.sync_frontlight();
+        self.battery.update(k.battery());
+        self.battery
+            .update_clock(k.clock_utc(), self.shared.settings.system_settings().tz_offset);
     }
 
     // sync button mapper and label widget from settings
@@ -423,9 +419,6 @@ impl AppManager {
             let result = self.controls.on_action(event);
             return self.apply_control_result(result);
         }
-        if self.quick_menu.open {
-            return self.handle_quick_menu(event);
-        }
 
         if matches!(event, ActionEvent::Press(Action::Menu)) {
             self.open_controls();
@@ -466,11 +459,6 @@ impl AppManager {
             if self.book_options.open() {
                 self.close_book_options();
             }
-            if self.quick_menu.open {
-                self.sync_quick_menu();
-                self.quick_menu.hide();
-                self.launcher.ctx.mark_dirty(self.quick_menu.region());
-            }
             if self.active() == AppId::Home {
                 self.home.on_event(
                     ActionEvent::Press(Action::Back),
@@ -491,11 +479,6 @@ impl AppManager {
             if self.book_options.open() {
                 self.close_book_options();
             }
-            if self.quick_menu.open {
-                self.sync_quick_menu();
-                self.quick_menu.hide();
-                self.launcher.ctx.mark_dirty(self.quick_menu.region());
-            }
             self.open_controls();
             return Transition::None;
         }
@@ -505,9 +488,6 @@ impl AppManager {
         }
         match touch {
             TouchEvent::Press { x, y } => {
-                if self.quick_menu.open {
-                    return Transition::None;
-                }
                 let immersive_reader = self.active() == AppId::Reader && self.reader.is_reading();
                 if immersive_reader {
                     return Transition::None;
@@ -544,10 +524,6 @@ impl AppManager {
             }
             TouchEvent::Tap { x, y } => {
                 self.clear_touch_feedback();
-                if self.quick_menu.open {
-                    let result = self.quick_menu.on_touch(x, y);
-                    return self.apply_quick_menu_result(result);
-                }
                 let immersive_reader = self.active() == AppId::Reader && self.reader.is_reading();
                 let has_back = self.active() != AppId::Home || self.home.is_history();
                 if has_back && !immersive_reader && touch_layout::contains(touch_layout::BACK, x, y)
@@ -579,9 +555,6 @@ impl AppManager {
                 y,
             } => {
                 self.clear_touch_feedback();
-                if self.quick_menu.open {
-                    return Transition::None;
-                }
                 let dx = x as i16 - start_x as i16;
                 let dy = y as i16 - start_y as i16;
                 if !(40..760).contains(&start_y) || dx.unsigned_abs().max(dy.unsigned_abs()) < 48 {
@@ -747,17 +720,17 @@ impl AppManager {
                             self.controls.panel_rect(),
                         ));
                 }
-                ControlAction::Contents
-                | ControlAction::PreviousChapter
-                | ControlAction::NextChapter => {
+                ControlAction::Contents => {
                     self.close_controls();
-                    let id = match action {
-                        ControlAction::Contents => crate::apps::reader::QA_TOC,
-                        ControlAction::PreviousChapter => crate::apps::reader::QA_PREV_CHAPTER,
-                        _ => crate::apps::reader::QA_NEXT_CHAPTER,
-                    };
-                    self.reader
-                        .on_quick_trigger(id, &mut self.launcher.ctx, self.shared);
+                    self.reader.open_contents(&mut self.launcher.ctx);
+                }
+                ControlAction::PreviousChapter => {
+                    self.close_controls();
+                    self.reader.prev_chapter();
+                }
+                ControlAction::NextChapter => {
+                    self.close_controls();
+                    self.reader.next_chapter();
                 }
                 ControlAction::Bookmark => {
                     self.reader.toggle_page_bookmark();
@@ -844,60 +817,6 @@ impl AppManager {
         }
     }
 
-    fn handle_quick_menu(&mut self, event: ActionEvent) -> Transition {
-        let action = match event {
-            ActionEvent::Press(a) | ActionEvent::Repeat(a) => a,
-            _ => return Transition::None,
-        };
-
-        let result = self.quick_menu.on_action(action);
-        self.apply_quick_menu_result(result)
-    }
-
-    fn apply_quick_menu_result(&mut self, result: QuickMenuResult) -> Transition {
-        match result {
-            QuickMenuResult::Consumed => {
-                if self.quick_menu.dirty {
-                    self.launcher.ctx.mark_dirty(self.quick_menu.region());
-                    self.quick_menu.dirty = false;
-                }
-                Transition::None
-            }
-
-            QuickMenuResult::Close => {
-                let region = self.quick_menu.region();
-                self.sync_quick_menu();
-                self.launcher.ctx.mark_dirty(region);
-                Transition::None
-            }
-
-            QuickMenuResult::RefreshScreen => {
-                self.sync_quick_menu();
-                self.launcher.ctx.mark_dirty(Self::SCREEN_REGION);
-                Transition::None
-            }
-
-            QuickMenuResult::GoHome => {
-                self.sync_quick_menu();
-                Transition::Home
-            }
-
-            QuickMenuResult::AppTrigger(id) => {
-                let active = self.launcher.active();
-                let region = self.quick_menu.region();
-                self.sync_quick_menu();
-
-                with_app!(active, self, |app| {
-                    app.on_quick_trigger(id, &mut self.launcher.ctx, self.shared);
-                    app.save_state(self.shared);
-                });
-
-                self.launcher.ctx.mark_dirty(region);
-                Transition::None
-            }
-        }
-    }
-
     pub fn apply_transition(&mut self, transition: Transition, k: &mut KernelHandle<'_>) {
         #[cfg(feature = "picco")]
         if transition == Transition::Push(AppId::Files)
@@ -906,19 +825,19 @@ impl AppManager {
         {
             self.apply_transition(Transition::Home, k);
         }
-        #[cfg(feature = "picco")]
-        {
-            if transition != Transition::None {
+        if transition != Transition::None {
+            if self.controls.open {
+                self.close_controls();
+            }
+            #[cfg(feature = "picco")]
+            {
                 self.back_pressed = false;
-                if self.controls.open {
-                    self.close_controls();
-                }
                 if self.book_options.open() {
                     self.close_book_options();
                 }
             }
-            self.save_controls(k);
         }
+        self.save_controls(k);
         if let Some(nav) = self.launcher.apply(transition) {
             log::info!("app: {:?} -> {:?}", nav.from, nav.to);
 
@@ -982,23 +901,19 @@ impl AppManager {
     pub async fn run_background(&mut self, k: &mut KernelHandle<'_>) {
         self.save_controls(k);
         let active = self.launcher.active();
-        #[cfg(feature = "picco")]
+        if self.battery.update(k.battery()) && active == AppId::Home && !self.home.is_history() {
+            self.launcher
+                .ctx
+                .mark_dirty(crate::apps::widgets::battery_status::REGION);
+        }
+        let tz = self.shared.settings.system_settings().tz_offset;
+        if self.battery.update_clock(k.clock_utc(), tz)
+            && active == AppId::Home
+            && !self.home.is_history()
         {
-            if self.battery.update(k.battery()) && active == AppId::Home && !self.home.is_history()
-            {
-                self.launcher
-                    .ctx
-                    .mark_dirty(crate::apps::widgets::battery_status::REGION);
-            }
-            let tz = self.shared.settings.system_settings().tz_offset;
-            if self.battery.update_clock(k.clock_utc(), tz)
-                && active == AppId::Home
-                && !self.home.is_history()
-            {
-                self.launcher
-                    .ctx
-                    .mark_dirty(crate::apps::widgets::battery_status::CLOCK_REGION);
-            }
+            self.launcher
+                .ctx
+                .mark_dirty(crate::apps::widgets::battery_status::CLOCK_REGION);
         }
         with_app!(active, self, |app| {
             app.background(&mut self.launcher.ctx, self.shared, k).await
@@ -1082,12 +997,13 @@ impl AppManager {
             }
         }
 
-        if self.quick_menu.open {
-            self.quick_menu.draw(strip);
-        }
-
         #[cfg(feature = "x4")]
-        self.bumps.draw(strip);
+        {
+            if active == AppId::Home && !self.home.is_history() {
+                self.battery.draw(strip);
+            }
+            self.bumps.draw(strip);
+        }
         #[cfg(feature = "picco")]
         {
             if (active == AppId::Home && !self.home.is_history()) || cover_opening {
@@ -1103,6 +1019,9 @@ impl AppManager {
                 );
             }
             self.book_options.draw(strip, self.files.selected_title());
+            if (active != AppId::Home || self.home.is_history()) && !cover_opening {
+                crate::apps::widgets::touch_ui::home_bar(strip);
+            }
         }
         self.controls
             .draw(strip, self.shared.settings.system_settings());
@@ -1124,36 +1043,10 @@ impl AppManager {
 
         let chrome = fonts::chrome_font();
         self.reader.set_chrome_font(chrome);
-        self.quick_menu.set_chrome_font(chrome);
         #[cfg(feature = "x4")]
         self.bumps.set_chrome_font(chrome);
         #[cfg(feature = "picco")]
         self.reader.set_ui_font_size(ui_idx);
-    }
-
-    fn sync_quick_menu(&mut self) {
-        let active = self.launcher.active();
-
-        for id in 0..MAX_APP_ACTIONS as u8 {
-            if let Some(value) = self.quick_menu.app_cycle_value(id) {
-                with_app!(active, self, |app| {
-                    app.on_quick_cycle_update(id, value, &mut self.launcher.ctx, self.shared);
-                });
-            }
-        }
-
-        let pending = with_app!(active, self, |app| app.pending_setting());
-        if let Some(setting) = pending {
-            match setting {
-                PendingSetting::BookFontSize(idx) => {
-                    let ss = self.shared.settings.system_settings_mut();
-                    if ss.book_font_size_idx != idx {
-                        ss.book_font_size_idx = idx;
-                        self.shared.settings.mark_dirty();
-                    }
-                }
-            }
-        }
     }
 
     #[inline]
@@ -1252,7 +1145,6 @@ impl AppLayer for AppManager {
     }
 
     fn needs_special_mode(&self) -> bool {
-        #[cfg(feature = "picco")]
         if self.settings.has_wifi_sync_request() {
             return true;
         }
@@ -1272,7 +1164,6 @@ impl AppLayer for AppManager {
         // peripheral is not accessed again until the next upload session.
         let wifi = unsafe { esp_hal::peripherals::WIFI::steal() };
 
-        #[cfg(feature = "picco")]
         if self.settings.take_wifi_sync_request() {
             let exit = crate::apps::upload::run_ntp_sync(
                 epd,
@@ -1281,6 +1172,9 @@ impl AppLayer for AppManager {
                 wifi,
                 self.shared.settings.wifi_config(),
                 self.shared.settings.system_settings().ui_font_size_idx,
+                self.shared.settings.system_settings().swap_buttons,
+                #[cfg(feature = "x4")]
+                &*self.bumps,
             )
             .await;
             return match exit {
@@ -1288,6 +1182,7 @@ impl AppLayer for AppManager {
                     self.sleep_requested = true;
                     Transition::None
                 }
+                #[cfg(feature = "picco")]
                 crate::apps::upload::UploadExit::Home => Transition::Home,
                 crate::apps::upload::UploadExit::Back => Transition::None,
             };
@@ -1302,6 +1197,7 @@ impl AppLayer for AppManager {
             delay,
             sd,
             self.shared.settings.system_settings().ui_font_size_idx,
+            self.shared.settings.system_settings().swap_buttons,
             #[cfg(feature = "x4")]
             &*self.bumps,
             self.shared.settings.wifi_config(),
@@ -1323,14 +1219,14 @@ impl AppLayer for AppManager {
     }
 
     fn suppress_deferred_input(&self) -> bool {
-        if self.controls.open {
-            return true;
-        }
         #[cfg(feature = "picco")]
-        if self.book_options.open() {
-            return true;
+        {
+            self.controls.open || self.book_options.open()
         }
-        self.quick_menu.open
+        #[cfg(feature = "x4")]
+        {
+            self.controls.open
+        }
     }
 
     fn take_sleep_request(&mut self) -> bool {

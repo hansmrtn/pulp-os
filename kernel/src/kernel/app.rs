@@ -8,10 +8,6 @@
 // the kernel is generic over an app identity type (AppIdType).
 // distros define their own AppId enum and implement AppIdType for
 // it. the kernel never knows which specific apps exist.
-//
-// QuickAction types also live here - they are pure data describing
-// what actions an app exposes; the renderer (QuickMenu widget) is
-// app-side, but the protocol is kernel-side
 
 use embassy_time::Instant;
 use esp_hal::delay::Delay;
@@ -24,49 +20,6 @@ use crate::drivers::strip::StripBuffer;
 use crate::ui::Region;
 
 use super::KernelHandle;
-
-pub const MAX_APP_ACTIONS: usize = 6;
-
-#[derive(Debug, Clone, Copy)]
-pub enum QuickActionKind {
-    Cycle {
-        value: u8,
-        options: &'static [&'static str],
-    },
-    Trigger {
-        display: &'static str,
-    },
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct QuickAction {
-    pub id: u8,
-    pub label: &'static str,
-    pub kind: QuickActionKind,
-}
-
-impl QuickAction {
-    pub const fn cycle(
-        id: u8,
-        label: &'static str,
-        value: u8,
-        options: &'static [&'static str],
-    ) -> Self {
-        Self {
-            id,
-            label,
-            kind: QuickActionKind::Cycle { value, options },
-        }
-    }
-
-    pub const fn trigger(id: u8, label: &'static str, display: &'static str) -> Self {
-        Self {
-            id,
-            label,
-            kind: QuickActionKind::Trigger { display },
-        }
-    }
-}
 
 // distros define their own AppId enum and implement this trait
 // the kernel uses HOME to initialise the nav stack and reset on
@@ -99,6 +52,12 @@ const MAX_DIRTY_REGIONS: usize = 4;
 pub struct DirtyRegions {
     rects: [Region; MAX_DIRTY_REGIONS],
     count: u8,
+}
+
+impl Default for DirtyRegions {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl DirtyRegions {
@@ -156,9 +115,9 @@ impl DirtyRegions {
 
         let mut best_idx = 0usize;
         let mut best_cost = u32::MAX;
-        for i in 0..MAX_DIRTY_REGIONS {
-            let merged = self.rects[i].union(region);
-            let cost = merged.area() - self.rects[i].area();
+        for (i, &rect) in self.rects.iter().enumerate() {
+            let merged = rect.union(region);
+            let cost = merged.area() - rect.area();
             if cost < best_cost {
                 best_cost = cost;
                 best_idx = i;
@@ -342,7 +301,7 @@ impl AppContext {
     // app header in the content area.
     // auto-marks the region dirty so the next render shows it.
     pub fn set_loading(&mut self, region: Region, msg: &str, pct: u8) {
-        let n = msg.len().min(LOADING_BUF_SIZE);
+        let n = crate::util::utf8_truncate(msg, LOADING_BUF_SIZE);
         let pct = pct.min(100);
         let msg_bytes = &msg.as_bytes()[..n];
 

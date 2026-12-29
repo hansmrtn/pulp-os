@@ -83,6 +83,7 @@ impl Rng {
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn draw_seg(
     strip: &mut StripBuffer,
     x0: i32,
@@ -205,7 +206,7 @@ fn draw_flow_field(rng: &mut Rng, strip: &mut StripBuffer, wy0: i32, wy1: i32) {
         px[i] = 80 + (rng.next() % 320) as i32;
         py[i] = 110 + (rng.next() % 550) as i32;
         spin[i] = if (rng.next() & 1) == 0 { 1 } else { -1 };
-        curl[i] = (rng.next() % 4) != 0;
+        curl[i] = !rng.next().is_multiple_of(4);
     }
 
     for gy in 0..8 {
@@ -242,7 +243,7 @@ fn draw_flow_field(rng: &mut Rng, strip: &mut StripBuffer, wy0: i32, wy1: i32) {
                 if !(0..480).contains(&x1) || !(0..768).contains(&y1) {
                     break;
                 }
-                let w = if step < 3 || step > 24 {
+                let w = if !(3..=24).contains(&step) {
                     1
                 } else if bold {
                     3

@@ -20,7 +20,6 @@ use pulp_os::apps::reader::ReaderApp;
 use pulp_os::apps::settings::SettingsApp;
 #[cfg(feature = "x4")]
 use pulp_os::apps::widgets::ButtonFeedback;
-use pulp_os::apps::widgets::QuickMenu;
 use pulp_os::board::action::ButtonMapper;
 use pulp_os::board::{Board, speed_up_spi};
 #[cfg(feature = "picco")]
@@ -60,7 +59,6 @@ fn custom_halt() -> ! {
 static STRIP: ConstStaticCell<StripBuffer> = ConstStaticCell::new(StripBuffer::new());
 static READER: ConstStaticCell<ReaderApp> = ConstStaticCell::new(ReaderApp::new());
 static LAUNCHER: ConstStaticCell<Launcher> = ConstStaticCell::new(Launcher::new());
-static QUICK_MENU: ConstStaticCell<QuickMenu> = ConstStaticCell::new(QuickMenu::new());
 #[cfg(feature = "x4")]
 static BUMPS: ConstStaticCell<ButtonFeedback> = ConstStaticCell::new(ButtonFeedback::new());
 static SERVICES: ConstStaticCell<AppServices> = ConstStaticCell::new(AppServices::new());
@@ -127,24 +125,22 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
     speed_up_spi();
 
     let sd = match board.storage.sd_card {
-        Some(card) => SdStorage::mount(card).await,
+        Some(card) => SdStorage::mount(card),
         None => SdStorage::empty(),
     };
 
     let sd_ok = sd.probe_ok();
-    if sd_ok {
-        if let Err(e) = storage::ensure_pulp_dir_async(&sd).await {
-            log::warn!("ensure_pulp_dir: {:?}", e);
-        }
+    if sd_ok && let Err(e) = storage::ensure_pulp_dir(&sd) {
+        log::warn!("ensure_pulp_dir: {:?}", e);
     }
 
     let mut input = InputDriver::new(board.input);
     let battery = input.read_battery();
     #[cfg(feature = "picco")]
-    let battery_empty = (0..EmptyDetector::READINGS).all(|_| input.read_battery().is_empty());
+    let battery_empty = battery.is_empty()
+        && (1..EmptyDetector::READINGS).all(|_| input.read_battery().is_empty());
 
     let mut kernel = Kernel::new(sd, epd, STRIP.take(), delay, sd_ok, battery);
-    #[cfg(feature = "picco")]
     kernel.set_clock_utc(input.read_clock_utc());
 
     #[cfg(feature = "picco")]
@@ -160,7 +156,6 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
         FILES.init(FilesApp::new()),
         READER.take(),
         SETTINGS.init(SettingsApp::new()),
-        QUICK_MENU.take(),
         #[cfg(feature = "x4")]
         BUMPS.take(),
         ButtonMapper::new(),

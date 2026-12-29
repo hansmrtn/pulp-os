@@ -1,7 +1,6 @@
 // paginated file browser for SD card root directory
 // background title scanner resolves EPUB titles from OPF metadata
 
-use alloc::vec::Vec;
 use core::fmt::Write as _;
 
 use crate::apps::{App, AppContext, AppId, Transition};
@@ -9,21 +8,16 @@ use crate::board::action::{Action, ActionEvent};
 use crate::board::{SCREEN_H, SCREEN_W};
 use crate::drivers::storage::DirEntry;
 use crate::drivers::strip::StripBuffer;
-use crate::error::{Error, ErrorKind};
+use crate::error::Error;
 use crate::fonts;
 use crate::kernel::KernelHandle;
-use crate::kernel::QuickAction;
 use crate::state::AppServices;
 use crate::ui::{CONTENT_TOP, FULL_CONTENT_W, LARGE_MARGIN, Region};
+#[cfg(feature = "picco")]
 use smol_epub::cache;
 use smol_epub::epub::{self, EpubMeta, EpubSpine};
-use smol_epub::zip::ZipIndex;
 
 const MAX_PAGE_SIZE: usize = 12;
-
-const QA_DELETE_FILE: u8 = 1;
-const QA_DELETE_CACHE: u8 = 2;
-const QA_MAX: usize = 2;
 
 const LIST_X: u16 = LARGE_MARGIN;
 const LIST_W: u16 = FULL_CONTENT_W;
@@ -39,7 +33,7 @@ fn compute_page_size(font_height: u16) -> usize {
     let row_h = crate::apps::widgets::touch_layout::row_height(font_height);
     let avail = crate::board::caps::LIST_BOTTOM
         .saturating_sub(crate::apps::widgets::touch_layout::LIST_TOP);
-    ((avail / row_h.max(1)) as usize).max(1).min(MAX_PAGE_SIZE)
+    ((avail / row_h.max(1)) as usize).clamp(1, MAX_PAGE_SIZE)
 }
 
 impl Default for FilesApp {
@@ -65,9 +59,9 @@ pub struct FilesApp {
     title_scanning: bool,
     title_reload: bool,
 
-    qa_buf: [QuickAction; QA_MAX],
-    qa_count: usize,
+    #[cfg(feature = "picco")]
     pending_delete_file: bool,
+    #[cfg(feature = "picco")]
     pending_delete_cache: bool,
     covers: [Option<crate::apps::covers::CoverImage>; MAX_PAGE_SIZE],
     cover_scan_idx: usize,
@@ -96,9 +90,9 @@ impl FilesApp {
             title_scan_idx: 0,
             title_scanning: false,
             title_reload: false,
-            qa_buf: [QuickAction::trigger(0, "", ""); QA_MAX],
-            qa_count: 0,
+            #[cfg(feature = "picco")]
             pending_delete_file: false,
+            #[cfg(feature = "picco")]
             pending_delete_cache: false,
             covers: [const { None }; MAX_PAGE_SIZE],
             cover_scan_idx: 0,
@@ -172,8 +166,8 @@ impl FilesApp {
                 }
             }
         }
-        for i in n..MAX_PAGE_SIZE {
-            self.covers[i] = None;
+        for slot in &mut self.covers[n..MAX_PAGE_SIZE] {
+            *slot = None;
         }
         if self.cover_scan_idx > n {
             self.cover_scan_idx = n;
@@ -186,7 +180,6 @@ impl FilesApp {
         if self.selected >= self.count && self.count > 0 {
             self.selected = self.count - 1;
         }
-        self.rebuild_quick_actions();
     }
 
     fn load_failed(&mut self, e: Error) {
@@ -194,7 +187,6 @@ impl FilesApp {
         self.error = Some(e);
         self.count = 0;
         self.total = 0;
-        self.qa_count = 0;
     }
 
     fn row_region(&self, index: usize) -> Region {
@@ -247,13 +239,9 @@ impl FilesApp {
         else {
             return false;
         };
-        if self.entries[index].is_dir {
-            return false;
-        }
         self.selected = index;
         self.focused = false;
         self.pressed = None;
-        self.rebuild_quick_actions();
         true
     }
 
@@ -266,9 +254,8 @@ impl FilesApp {
 
     #[cfg(feature = "picco")]
     pub fn selected_has_cache(&self) -> bool {
-        self.qa_buf[..self.qa_count]
-            .iter()
-            .any(|action| action.id == QA_DELETE_CACHE)
+        self.selected_entry()
+            .is_some_and(|e| crate::state::library::is_epub_name(&e.name[..e.name_len as usize]))
     }
 
     #[cfg(feature = "picco")]
@@ -292,7 +279,6 @@ impl FilesApp {
             let old = self.selected;
             self.selected -= 1;
             self.mark_selection_change(ctx, old);
-            self.rebuild_quick_actions();
         } else if self.scroll > 0 {
             self.scroll = self.scroll.saturating_sub(1);
             self.needs_load = true;
@@ -308,7 +294,6 @@ impl FilesApp {
             let old = self.selected;
             self.selected += 1;
             self.mark_selection_change(ctx, old);
-            self.rebuild_quick_actions();
         } else if self.scroll + self.count < self.total {
             self.scroll += 1;
             self.needs_load = true;
@@ -333,28 +318,6 @@ impl FilesApp {
             self.selected = 0;
             self.mark_selection_change(ctx, old);
         }
-    }
-
-    fn rebuild_quick_actions(&mut self) {
-        let mut n = 0usize;
-        let (is_file, is_epub) = if self.selected < self.count {
-            let e = &self.entries[self.selected];
-            let nm = &e.name[..e.name_len as usize];
-            let epub = !e.is_dir && crate::state::library::is_epub_name(nm);
-            (!e.is_dir, epub)
-        } else {
-            (false, false)
-        };
-
-        if is_file {
-            self.qa_buf[n] = QuickAction::trigger(QA_DELETE_FILE, "Delete File", "Delete");
-            n += 1;
-            if is_epub {
-                self.qa_buf[n] = QuickAction::trigger(QA_DELETE_CACHE, "Delete Cache", "Delete");
-                n += 1;
-            }
-        }
-        self.qa_count = n;
     }
 
     fn jump_down(&mut self, ctx: &mut AppContext) {
@@ -428,36 +391,38 @@ impl App<AppId> for FilesApp {
         shared: &mut AppServices,
         k: &mut KernelHandle<'_>,
     ) {
+        #[cfg(feature = "picco")]
         if self.pending_delete_file {
             self.pending_delete_file = false;
             if let Some(entry) = self.selected_entry() {
-                if !entry.is_dir {
-                    let mut nb = [0u8; 13];
-                    let nl = entry.name_len as usize;
-                    nb[..nl].copy_from_slice(&entry.name[..nl]);
-                    let name = core::str::from_utf8(&nb[..nl]).unwrap_or("");
-                    log::info!("files: deleting {}", name);
+                let mut nb = [0u8; 13];
+                let nl = entry.name_len as usize;
+                nb[..nl].copy_from_slice(&entry.name[..nl]);
+                let name = core::str::from_utf8(&nb[..nl]).unwrap_or("");
+                log::info!("files: deleting {}", name);
 
-                    match k.delete_file(name) {
-                        Ok(()) => {
-                            log::info!("files: deleted {}", name);
-                            shared.bookmarks.remove(&nb[..nl]);
-                            let mut recent = [0u8; 32];
-                            if let Ok((_, n)) =
-                                k.read_app_data_start(crate::apps::RECENT_FILE, &mut recent)
-                                && recent[..n].eq_ignore_ascii_case(&nb[..nl])
-                            {
-                                let _ = k.write_app_data(crate::apps::RECENT_FILE, &[]);
-                            }
-                            shared.library.invalidate();
-                            self.needs_load = true;
-                            self.stale_cache = true;
-                            self.title_scan_idx = 0;
-                            self.title_scanning = true;
+                match k.delete_file(name) {
+                    Ok(()) => {
+                        log::info!("files: deleted {}", name);
+                        let cf = cache::cache_filename(cache::fnv1a(name.as_bytes()));
+                        let _ = k.delete_cache(cache::cache_filename_str(&cf));
+                        crate::apps::covers::delete_cached(k, name);
+                        shared.bookmarks.remove(&nb[..nl]);
+                        let mut recent = [0u8; 32];
+                        if let Ok((_, n)) =
+                            k.read_app_data_start(crate::apps::RECENT_FILE, &mut recent)
+                            && recent[..n].eq_ignore_ascii_case(&nb[..nl])
+                        {
+                            let _ = k.write_app_data(crate::apps::RECENT_FILE, &[]);
                         }
-                        Err(e) => {
-                            log::warn!("files: delete failed: {}", e);
-                        }
+                        shared.library.invalidate();
+                        self.needs_load = true;
+                        self.stale_cache = true;
+                        self.title_scan_idx = 0;
+                        self.title_scanning = true;
+                    }
+                    Err(e) => {
+                        log::warn!("files: delete failed: {}", e);
                     }
                 }
             }
@@ -466,27 +431,25 @@ impl App<AppId> for FilesApp {
             return;
         }
 
+        #[cfg(feature = "picco")]
         if self.pending_delete_cache {
             self.pending_delete_cache = false;
             if let Some(entry) = self.selected_entry() {
-                if !entry.is_dir {
-                    let nl = entry.name_len as usize;
-                    let name = core::str::from_utf8(&entry.name[..nl]).unwrap_or("");
-                    let hash = cache::fnv1a(name.as_bytes());
-                    let cf = cache::cache_filename(hash);
-                    let cf_str = cache::cache_filename_str(&cf);
-                    log::info!("files: deleting cache for {} ({})", name, cf_str);
+                let nl = entry.name_len as usize;
+                let name = core::str::from_utf8(&entry.name[..nl]).unwrap_or("");
+                let hash = cache::fnv1a(name.as_bytes());
+                let cf = cache::cache_filename(hash);
+                let cf_str = cache::cache_filename_str(&cf);
+                log::info!("files: deleting cache for {} ({})", name, cf_str);
 
-                    // delete v3 flat cache file (best effort)
-                    match k.delete_cache(cf_str) {
-                        Ok(()) => log::info!("files: cache deleted for {}", name),
-                        Err(e) => log::warn!("files: cache delete failed: {}", e),
-                    }
-                    crate::apps::covers::delete_cached(k, name);
-                    self.covers[self.selected] = None;
-                    self.cover_scan_idx = self.cover_scan_idx.min(self.selected);
-                    ctx.mark_dirty(self.row_region(self.selected));
+                match k.delete_cache(cf_str) {
+                    Ok(()) => log::info!("files: cache deleted for {}", name),
+                    Err(e) => log::warn!("files: cache delete failed: {}", e),
                 }
+                crate::apps::covers::delete_cached(k, name);
+                self.covers[self.selected] = None;
+                self.cover_scan_idx = self.cover_scan_idx.min(self.selected);
+                ctx.mark_dirty(self.row_region(self.selected));
             }
             return;
         }
@@ -526,7 +489,7 @@ impl App<AppId> for FilesApp {
             let idx = self.cover_scan_idx;
             self.cover_scan_idx += 1;
             self.spinner = self.spinner.wrapping_add(1);
-            if self.covers[idx].is_none() && !self.entries[idx].is_dir {
+            if self.covers[idx].is_none() {
                 let mut nb = [0u8; 13];
                 let nl = self.entries[idx].name_len as usize;
                 nb[..nl].copy_from_slice(&self.entries[idx].name[..nl]);
@@ -617,12 +580,8 @@ impl App<AppId> for FilesApp {
 
             ActionEvent::Press(Action::Select) => {
                 if let Some(entry) = self.selected_entry() {
-                    if entry.is_dir {
-                        Transition::None
-                    } else {
-                        ctx.set_message(entry.name_str().as_bytes());
-                        Transition::Push(AppId::Reader)
-                    }
+                    ctx.set_message(entry.name_str().as_bytes());
+                    Transition::Push(AppId::Reader)
                 } else {
                     Transition::None
                 }
@@ -646,7 +605,6 @@ impl App<AppId> for FilesApp {
             crate::apps::widgets::touch_layout::list_hit(x, y, self.row_height(), self.count)
         {
             self.selected = i;
-            self.rebuild_quick_actions();
             return self.on_event(ActionEvent::Press(Action::Select), ctx, shared);
         }
         Transition::None
@@ -675,22 +633,6 @@ impl App<AppId> for FilesApp {
     fn draw(&self, strip: &mut StripBuffer) {
         self.draw_list(strip);
     }
-
-    fn quick_actions(&self) -> &[QuickAction] {
-        &self.qa_buf[..self.qa_count]
-    }
-
-    fn on_quick_trigger(&mut self, id: u8, _ctx: &mut AppContext, _shared: &mut AppServices) {
-        match id {
-            QA_DELETE_FILE => {
-                self.pending_delete_file = true;
-            }
-            QA_DELETE_CACHE => {
-                self.pending_delete_cache = true;
-            }
-            _ => {}
-        }
-    }
 }
 
 impl FilesApp {
@@ -701,9 +643,8 @@ impl FilesApp {
 
         let visible = self.count.min(self.page_size);
         let scanning_covers = self.cover_scan_idx < visible
-            && (self.cover_scan_idx..visible).any(|i| {
-                !self.entries[i].is_dir && crate::apps::covers::is_epub(self.entries[i].name_str())
-            });
+            && (self.cover_scan_idx..visible)
+                .any(|i| crate::apps::covers::is_epub(self.entries[i].name_str()));
         let busy = self.needs_load || scanning_covers || self.title_scanning;
 
         let mut status = crate::ui::StackFmt::<24>::new();
@@ -797,7 +738,6 @@ impl FilesApp {
                 if let Some(cover) = &self.covers[i] {
                     crate::apps::covers::draw_thumb(strip, slot, cover, pressed);
                 } else if i >= self.cover_scan_idx
-                    && !entry.is_dir
                     && crate::apps::covers::is_epub(entry.name_str())
                 {
                     let box_rect = Region::new(
@@ -820,7 +760,7 @@ impl FilesApp {
                         self.spinner.wrapping_add(i as u8),
                     );
                 }
-                if entry.has_real_title() && !entry.is_dir {
+                if entry.has_real_title() {
                     let top = rect.y + rect.h.saturating_sub(body_h + 22) / 2;
                     touch_ui::text_fg(
                         strip,
@@ -880,100 +820,35 @@ pub(crate) fn scan_epub_title_entry(
 ) -> bool {
     log::info!("titles: scanning {} (idx {})", name, idx);
 
-    let result = (|| -> crate::error::Result<()> {
-        let file_size = k.file_size(name)?;
-        if file_size < 22 {
-            return Err(Error::new(ErrorKind::InvalidData, "title_scan: too small"));
-        }
+    let Ok(file_size) = k.file_size(name) else {
+        log::warn!("titles: {} failed: size lookup", name);
+        return false;
+    };
+    let Some(opened) = crate::apps::covers::open_epub_opf(k, name, file_size) else {
+        log::warn!("titles: {} failed: OPF read", name);
+        return false;
+    };
 
-        let tail_size = (file_size as usize).min(512);
-        let tail_offset = file_size - tail_size as u32;
-        let mut buf = [0u8; 512];
-        let n = k.read_chunk(name, tail_offset, &mut buf[..tail_size])?;
-
-        // ZipIndex::parse_eocd returns Result<_, &'static str>;
-        // the From<&'static str> impl on Error converts automatically via ?
-        let (cd_offset, cd_size) = ZipIndex::parse_eocd(&buf[..n], file_size)?;
-
-        let mut cd_buf = Vec::new();
-        cd_buf
-            .try_reserve_exact(cd_size as usize)
-            .map_err(|_| Error::new(ErrorKind::OutOfMemory, "title_scan: CD alloc"))?;
-        cd_buf.resize(cd_size as usize, 0);
-
-        let mut total = 0usize;
-        while total < cd_buf.len() {
-            let rd = k.read_chunk(name, cd_offset + total as u32, &mut cd_buf[total..])?;
-            if rd == 0 {
-                return Err(Error::new(
-                    ErrorKind::InvalidData,
-                    "title_scan: CD truncated",
-                ));
-            }
-            total += rd;
-        }
-
-        let mut zip = ZipIndex::new();
-        zip.parse_central_directory(&cd_buf)?;
-        drop(cd_buf);
-
-        let mut opf_path_buf = [0u8; epub::OPF_PATH_CAP];
-        let opf_path_len = if let Some(ci) = zip.find("META-INF/container.xml") {
-            let container = smol_epub::zip::extract_entry(
-                zip.entry(ci),
-                zip.entry(ci).local_offset,
-                |off, b| {
-                    k.read_chunk(name, off, b)
-                        .map_err(|e: Error| -> &'static str { e.into() })
-                },
-            )?;
-            let len = epub::parse_container(&container, &mut opf_path_buf)?;
-            drop(container);
-            len
-        } else {
-            epub::find_opf_in_zip(&zip, &mut opf_path_buf)?
-        };
-
-        let opf_path = core::str::from_utf8(&opf_path_buf[..opf_path_len])
-            .map_err(|_| Error::new(ErrorKind::BadEncoding, "title_scan: OPF path"))?;
-
-        let opf_idx = zip
-            .find(opf_path)
-            .or_else(|| zip.find_icase(opf_path))
-            .ok_or(Error::new(ErrorKind::NotFound, "title_scan: OPF entry"))?;
-
-        let opf_data = smol_epub::zip::extract_entry(
-            zip.entry(opf_idx),
-            zip.entry(opf_idx).local_offset,
-            |off, b| {
-                k.read_chunk(name, off, b)
-                    .map_err(|e: Error| -> &'static str { e.into() })
-            },
-        )?;
-
-        let opf_dir = opf_path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
-        let mut meta = EpubMeta::new();
-        let mut spine = EpubSpine::new();
-        epub::parse_opf(&opf_data, opf_dir, &zip, &mut meta, &mut spine)?;
-        drop(opf_data);
-
-        let title = meta.title_str();
-        if title.is_empty() {
-            return Err(Error::new(
-                ErrorKind::ParseFailed,
-                "title_scan: no title in OPF",
-            ));
-        }
-
-        log::info!("titles: {} -> \"{}\"", name, title);
-        let _ = shared.library.record_title(k, idx, title.as_bytes());
-
-        Ok(())
-    })();
-
-    if let Err(e) = &result {
+    let mut meta = EpubMeta::new();
+    let mut spine = EpubSpine::new();
+    if let Err(e) = epub::parse_opf(
+        &opened.opf_data,
+        opened.opf_dir(),
+        &opened.zip,
+        &mut meta,
+        &mut spine,
+    ) {
         log::warn!("titles: {} failed: {}", name, e);
+        return false;
     }
 
-    result.is_ok()
+    let title = meta.title_str();
+    if title.is_empty() {
+        log::warn!("titles: {} failed: no title in OPF", name);
+        return false;
+    }
+
+    log::info!("titles: {} -> \"{}\"", name, title);
+    let _ = shared.library.record_title(k, idx, title.as_bytes());
+    true
 }

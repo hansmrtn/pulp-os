@@ -11,9 +11,9 @@ pub mod input;
 pub mod input_event;
 #[cfg(feature = "picco")]
 pub mod light_levels;
-#[cfg(feature = "picco")]
 pub mod rtc_clock;
 pub mod sdcard;
+#[cfg(feature = "x4")]
 pub mod ssd1677;
 #[cfg(feature = "picco")]
 pub mod ssd2677;

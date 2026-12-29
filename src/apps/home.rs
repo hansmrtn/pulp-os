@@ -15,12 +15,7 @@ const MAX_ITEMS: usize = 4;
 
 const CONTENT_REGION: Region = Region::new(0, CONTENT_TOP, SCREEN_W, SCREEN_H - CONTENT_TOP);
 
-fn compute_item_regions(
-    heading_line_h: u16,
-    body_line_h: u16,
-    recent: bool,
-) -> [Region; MAX_ITEMS] {
-    let _ = heading_line_h;
+fn compute_item_regions(body_line_h: u16, recent: bool) -> [Region; MAX_ITEMS] {
     let row_h = (body_line_h.saturating_add(16).max(52) + 7) & !7;
     let gap = 8;
     let stride = row_h + gap;
@@ -148,7 +143,7 @@ impl HomeApp {
             state: HomeState::Menu,
             selected: 0,
             ui_fonts: uf,
-            item_regions: compute_item_regions(uf.heading.line_height, uf.body.line_height, false),
+            item_regions: compute_item_regions(uf.body.line_height, false),
             item_count: 3, // updated after load; may include Continue
             recent_book: [0u8; 32],
             recent_book_len: 0,
@@ -172,11 +167,7 @@ impl HomeApp {
 
     pub fn set_ui_font_size(&mut self, idx: u8) {
         self.ui_fonts = fonts::UiFonts::for_size(idx);
-        self.item_regions = compute_item_regions(
-            self.ui_fonts.heading.line_height,
-            self.ui_fonts.body.line_height,
-            self.has_recent(),
-        );
+        self.item_regions = compute_item_regions(self.ui_fonts.body.line_height, self.has_recent());
         self.ui_font_idx = idx;
     }
 
@@ -222,10 +213,6 @@ impl HomeApp {
         if self.state == HomeState::ShowBookmarks {
             self.needs_load_bookmarks = true;
         }
-        #[cfg(feature = "picco")]
-        {
-            self.needs_load_recent = true;
-        }
         log::info!(
             "home: restore_state state={:?} selected={}",
             self.state,
@@ -257,16 +244,48 @@ impl HomeApp {
         self.needs_load_recent = false;
     }
 
+    fn load_recent_cached(&mut self, shared: &mut AppServices, k: &mut KernelHandle<'_>) {
+        self.load_recent(k);
+        self.recent_title_len = 0;
+        if !self.has_recent() {
+            return;
+        }
+        let _ = shared.library.ensure_loaded(k);
+        if let Some((title, len)) = shared
+            .library
+            .find_title(&self.recent_book[..self.recent_book_len])
+        {
+            let n = (len as usize).min(self.recent_title.len());
+            self.recent_title[..n].copy_from_slice(&title[..n]);
+            self.recent_title_len = n;
+        }
+        if self.recent_cover.is_none()
+            && let Ok(name) = core::str::from_utf8(&self.recent_book[..self.recent_book_len])
+            && let Ok(size) = k.file_size(name)
+        {
+            match crate::apps::covers::load_cached(k, name, size) {
+                crate::apps::covers::CoverCache::Hit(img) => {
+                    self.recent_cover = Some(img);
+                    self.needs_load_cover = false;
+                }
+                crate::apps::covers::CoverCache::NoCover => {
+                    self.recent_cover = None;
+                    self.needs_load_cover = false;
+                }
+                crate::apps::covers::CoverCache::Missing => {
+                    self.recent_cover = None;
+                    self.needs_load_cover = true;
+                }
+            }
+        }
+    }
+
     fn rebuild_item_count(&mut self) {
         self.item_count = if self.recent_book_len > 0 { 4 } else { 3 };
         if self.selected >= self.item_count {
             self.selected = 0;
         }
-        self.item_regions = compute_item_regions(
-            self.ui_fonts.heading.line_height,
-            self.ui_fonts.body.line_height,
-            self.has_recent(),
-        );
+        self.item_regions = compute_item_regions(self.ui_fonts.body.line_height, self.has_recent());
     }
 
     fn has_recent(&self) -> bool {
@@ -338,9 +357,7 @@ impl HomeApp {
 
     fn bm_visible_lines(&self) -> usize {
         let avail = crate::board::caps::LIST_BOTTOM.saturating_sub(self.bm_list_y());
-        ((avail / self.bm_row_height().max(1)) as usize)
-            .max(1)
-            .min(MAX_SAVED_MARKS)
+        ((avail / self.bm_row_height().max(1)) as usize).clamp(1, MAX_SAVED_MARKS)
     }
 
     fn bm_row_region(&self, i: usize) -> Region {
@@ -368,7 +385,6 @@ impl HomeApp {
         crate::apps::widgets::touch_layout::row_height(self.ui_fonts.body.line_height)
     }
 
-    #[cfg(feature = "picco")]
     pub fn is_history(&self) -> bool {
         self.state == HomeState::ShowBookmarks
     }
@@ -463,29 +479,29 @@ impl App<AppId> for HomeApp {
     fn on_enter(
         &mut self,
         ctx: &mut AppContext,
-        _shared: &mut AppServices,
+        shared: &mut AppServices,
         k: &mut KernelHandle<'_>,
     ) {
-        self.load_recent(k);
+        self.load_recent_cached(shared, k);
         ctx.clear_message();
         self.state = HomeState::Menu;
         self.selected = 0;
         self.focused = cfg!(feature = "x4");
         self.pressed = None;
-        self.needs_load_recent = self.has_recent();
+        self.needs_load_recent = false;
         ctx.mark_dirty(CONTENT_REGION);
     }
 
     fn on_resume(
         &mut self,
         ctx: &mut AppContext,
-        _shared: &mut AppServices,
+        shared: &mut AppServices,
         k: &mut KernelHandle<'_>,
     ) {
-        self.load_recent(k);
+        self.load_recent_cached(shared, k);
         self.state = HomeState::Menu;
         self.selected = 0;
-        self.needs_load_recent = true;
+        self.needs_load_recent = false;
         self.focused = cfg!(feature = "x4");
         self.pressed = None;
         ctx.mark_dirty(CONTENT_REGION);
@@ -512,39 +528,7 @@ impl App<AppId> for HomeApp {
             old_title[..old_title_len].copy_from_slice(&self.recent_title[..old_title_len]);
             let had_cover = self.recent_cover.is_some();
 
-            self.load_recent(k);
-            self.recent_title_len = 0;
-            if self.has_recent() {
-                let _ = shared.library.ensure_loaded(k);
-                if let Some((title, len)) = shared
-                    .library
-                    .find_title(&self.recent_book[..self.recent_book_len])
-                {
-                    let n = (len as usize).min(self.recent_title.len());
-                    self.recent_title[..n].copy_from_slice(&title[..n]);
-                    self.recent_title_len = n;
-                }
-                if self.recent_cover.is_none()
-                    && let Ok(name) =
-                        core::str::from_utf8(&self.recent_book[..self.recent_book_len])
-                    && let Ok(size) = k.file_size(name)
-                {
-                    match crate::apps::covers::load_cached(k, name, size) {
-                        crate::apps::covers::CoverCache::Hit(img) => {
-                            self.recent_cover = Some(img);
-                            self.needs_load_cover = false;
-                        }
-                        crate::apps::covers::CoverCache::NoCover => {
-                            self.recent_cover = None;
-                            self.needs_load_cover = false;
-                        }
-                        crate::apps::covers::CoverCache::Missing => {
-                            self.recent_cover = None;
-                            self.needs_load_cover = true;
-                        }
-                    }
-                }
-            }
+            self.load_recent_cached(shared, k);
             let changed = self.item_count != old_count
                 || self.recent_title_len != old_title_len
                 || self.recent_title[..self.recent_title_len] != old_title[..old_title_len]
@@ -577,9 +561,6 @@ impl App<AppId> for HomeApp {
                 let Some(entry) = shared.library.entry(i) else {
                     continue;
                 };
-                if entry.is_dir {
-                    continue;
-                }
                 let fname = &entry.name[..entry.name_len as usize];
                 let dir = smol_epub::cache::dir_name_for_hash(smol_epub::cache::fnv1a(fname));
                 book_marks.load(k, smol_epub::cache::dir_name_str(&dir));
@@ -856,14 +837,6 @@ impl HomeApp {
 impl HomeApp {
     fn draw_menu(&self, strip: &mut StripBuffer) {
         use crate::apps::widgets::touch_ui;
-        #[cfg(feature = "x4")]
-        touch_ui::text(
-            strip,
-            Region::new(24, CONTENT_TOP + 4, 180, 24),
-            "pulp-os",
-            fonts::chrome_font(),
-            Alignment::CenterLeft,
-        );
         for i in 0..self.item_count {
             let rect = self.item_regions[i];
             if !rect.intersects(strip.logical_window()) {

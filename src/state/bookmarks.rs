@@ -151,7 +151,12 @@ impl BmListEntry {
     }
 
     pub fn set_title(&mut self, s: &[u8]) {
-        let n = s.len().min(TITLE_CAP);
+        let mut n = s.len().min(TITLE_CAP);
+        if n < s.len() {
+            while n > 0 && (s[n] & 0xC0) == 0x80 {
+                n -= 1;
+            }
+        }
         self.title[..n].copy_from_slice(&s[..n]);
         self.title_len = n as u8;
     }
@@ -204,12 +209,11 @@ impl BookmarkCache {
                 Err(_) => continue,
             };
             let size = size as usize;
-            if size < HEADER_LEN
-                || size > MAX_FILE_LEN
+            if !(HEADER_LEN..=MAX_FILE_LEN).contains(&size)
                 || n != size
                 || buf[..4] != FILE_MAGIC
                 || buf[4] != 2
-                || u32::from_le_bytes([buf[12], buf[13], buf[14], buf[15]]) != FILE_COMMIT
+                || read_u32_le(&buf, 12) != FILE_COMMIT
             {
                 continue;
             }
@@ -217,17 +221,16 @@ impl BookmarkCache {
             let count = buf[5] as usize;
             if count > SLOTS
                 || size != HEADER_LEN + count * RECORD_LEN
-                || u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]])
-                    != checksum(&buf[HEADER_LEN..size])
+                || read_u32_le(&buf, 8) != checksum(&buf[HEADER_LEN..size])
             {
                 continue;
             }
 
-            let generation = u16::from_le_bytes([buf[6], buf[7]]);
+            let generation = read_u16_le(&buf, 6);
             if !loaded_new || generation_is_newer(generation, best_generation) {
-                for i in 0..count {
+                for (i, slot) in self.slots.iter_mut().enumerate().take(count) {
                     let base = HEADER_LEN + i * RECORD_LEN;
-                    self.slots[i] = BookmarkSlot::decode(&buf[base..base + RECORD_LEN]);
+                    *slot = BookmarkSlot::decode(&buf[base..base + RECORD_LEN]);
                 }
                 best_count = count;
                 best_generation = generation;
@@ -247,18 +250,16 @@ impl BookmarkCache {
                 Ok((_, n)) => (n / RECORD_LEN).min(SLOTS),
                 Err(_) => 0,
             };
-            for i in 0..count {
+            for (i, slot) in self.slots.iter_mut().enumerate().take(count) {
                 let base = i * RECORD_LEN;
-                self.slots[i] = BookmarkSlot::decode(&legacy[base..base + RECORD_LEN]);
+                *slot = BookmarkSlot::decode(&legacy[base..base + RECORD_LEN]);
             }
             self.active_file = 0;
             self.active_generation = 0;
             count
         };
 
-        for i in slot_count..SLOTS {
-            self.slots[i] = BookmarkSlot::EMPTY;
-        }
+        self.slots[slot_count..SLOTS].fill(BookmarkSlot::EMPTY);
 
         self.count = slot_count;
         self.dirty = false;
@@ -273,8 +274,7 @@ impl BookmarkCache {
         }
 
         let key = fnv1a_icase(filename);
-        for i in 0..self.count {
-            let slot = &self.slots[i];
+        for slot in &self.slots[..self.count] {
             if slot.valid && slot.name_hash == key && slot.matches_name(filename) {
                 return Some(*slot);
             }
@@ -290,11 +290,10 @@ impl BookmarkCache {
         let mut gens = [0u16; SLOTS];
         let mut count = 0usize;
 
-        for i in 0..self.count {
+        for slot in &self.slots[..self.count] {
             if count >= out.len() {
                 break;
             }
-            let slot = &self.slots[i];
             if slot.valid && slot.name_len > 0 {
                 gens[count] = slot.generation;
                 out[count] = BmListEntry {
@@ -338,9 +337,9 @@ impl BookmarkCache {
         let mut lru_slot: Option<usize> = None;
         let mut lru_gen: u16 = u16::MAX;
 
-        for i in 0..self.count {
-            let slot = &self.slots[i];
-
+        // Scan all slots so max_gen reflects the newest bookmark across the
+        // entire table even when updating an existing slot near index 0.
+        for (i, slot) in self.slots[..self.count].iter().enumerate() {
             if !slot.valid {
                 if first_free.is_none() {
                     first_free = Some(i);
@@ -356,12 +355,11 @@ impl BookmarkCache {
                 lru_slot = Some(i);
             }
 
-            if slot.name_hash == key && slot.matches_name(filename) {
+            if target.is_none() && slot.name_hash == key && slot.matches_name(filename) {
                 if slot.byte_offset == byte_offset && slot.chapter == chapter {
                     return;
                 }
                 target = Some(i);
-                break;
             }
         }
 
@@ -409,8 +407,7 @@ impl BookmarkCache {
             return;
         }
         let key = fnv1a_icase(filename);
-        for i in 0..self.count {
-            let slot = &mut self.slots[i];
+        for slot in &mut self.slots[..self.count] {
             if slot.valid && slot.name_hash == key && slot.matches_name(filename) {
                 slot.valid = false;
                 self.dirty = true;
@@ -431,9 +428,9 @@ impl BookmarkCache {
         let file_len = self.count * RECORD_LEN;
         let mut buf = [0u8; MAX_FILE_LEN];
 
-        for i in 0..self.count {
+        for (i, slot) in self.slots[..self.count].iter().enumerate() {
             let base = HEADER_LEN + i * RECORD_LEN;
-            let rec = self.slots[i].encode();
+            let rec = slot.encode();
             buf[base..base + RECORD_LEN].copy_from_slice(&rec);
         }
 

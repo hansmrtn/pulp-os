@@ -55,7 +55,7 @@ impl LibraryIndex {
     }
 
     fn load_titles(&mut self, k: &mut KernelHandle<'_>) -> Result<()> {
-        let size = match k.app_data_size(TITLES_FILE) {
+        let size = match k.cache_file_size(TITLES_FILE) {
             Ok(size) if size > 0 => size,
             _ => return Ok(()),
         };
@@ -67,7 +67,7 @@ impl LibraryIndex {
 
         while offset < size {
             let want = (size - offset).min(buf.len() as u32) as usize;
-            let n = k.read_app_data_chunk(TITLES_FILE, offset, &mut buf[..want])?;
+            let n = k.read_cache_chunk(TITLES_FILE, offset, &mut buf[..want])?;
             if n == 0 {
                 break;
             }
@@ -159,14 +159,13 @@ impl LibraryIndex {
     pub fn count_epubs(&self) -> usize {
         self.entries[..self.count]
             .iter()
-            .filter(|e| !e.is_dir && is_epub_name(e.name_str().as_bytes()))
+            .filter(|e| is_epub_name(e.name_str().as_bytes()))
             .count()
     }
 
     pub fn next_epub(&self, from: usize) -> Option<(usize, [u8; 13], u8, u32)> {
-        for i in from..self.count {
-            let e = &self.entries[i];
-            if !e.is_dir && is_epub_name(e.name_str().as_bytes()) {
+        for (i, e) in self.entries[..self.count].iter().enumerate().skip(from) {
+            if is_epub_name(e.name_str().as_bytes()) {
                 return Some((i, e.name, e.name_len, e.size));
             }
         }
@@ -174,12 +173,8 @@ impl LibraryIndex {
     }
 
     pub fn next_untitled_epub(&self, from: usize) -> Option<(usize, [u8; 13], u8)> {
-        for i in from..self.count {
-            let e = &self.entries[i];
-            if e.has_real_title() || e.is_dir {
-                continue;
-            }
-            if is_epub_name(e.name_str().as_bytes()) {
+        for (i, e) in self.entries[..self.count].iter().enumerate().skip(from) {
+            if !e.has_real_title() && is_epub_name(e.name_str().as_bytes()) {
                 return Some((i, e.name, e.name_len));
             }
         }
@@ -187,18 +182,11 @@ impl LibraryIndex {
     }
 
     pub fn find_title(&self, filename: &[u8]) -> Option<(&[u8], u8)> {
-        let name = match core::str::from_utf8(filename) {
-            Ok(s) => s,
-            Err(_) => return None,
-        };
-        for i in 0..self.count {
-            let e = &self.entries[i];
+        let name = core::str::from_utf8(filename).ok()?;
+        for e in &self.entries[..self.count] {
             if e.name_str().eq_ignore_ascii_case(name) {
                 let len = (e.title_len & 0x7F) as usize;
-                if len > 0 {
-                    return Some((&e.title[..len], len as u8));
-                }
-                return None;
+                return (len > 0).then_some((&e.title[..len], len as u8));
             }
         }
         None
@@ -259,24 +247,15 @@ impl LibraryIndex {
         contents
             .try_reserve_exact(max_bytes)
             .map_err(|_| Error::new(ErrorKind::OutOfMemory, "rewrite_titles: alloc"))?;
-        let mut line = [0u8; 128];
         for entry in &self.entries[..self.count] {
             if !entry.has_real_title() {
                 continue;
             }
-
             let title_len = (entry.title_len & 0x7F) as usize;
-            let line_len = entry.name_len as usize + 1 + title_len + 1;
-            if line_len > line.len() {
-                continue;
-            }
-
-            line[..entry.name_len as usize].copy_from_slice(&entry.name[..entry.name_len as usize]);
-            line[entry.name_len as usize] = b'\t';
-            line[entry.name_len as usize + 1..entry.name_len as usize + 1 + title_len]
-                .copy_from_slice(&entry.title[..title_len]);
-            line[line_len - 1] = b'\n';
-            contents.extend_from_slice(&line[..line_len]);
+            contents.extend_from_slice(&entry.name[..entry.name_len as usize]);
+            contents.push(b'\t');
+            contents.extend_from_slice(&entry.title[..title_len]);
+            contents.push(b'\n');
         }
 
         k.write_app_data(TITLES_FILE, &contents)
@@ -296,9 +275,6 @@ fn sort_entries(entries: &mut [DirEntry], count: usize) {
 }
 
 fn entry_gt(a: &DirEntry, b: &DirEntry) -> bool {
-    if a.is_dir != b.is_dir {
-        return !a.is_dir;
-    }
     let an = a.name_str().as_bytes();
     let bn = b.name_str().as_bytes();
     for (ab, bb) in an.iter().zip(bn.iter()) {

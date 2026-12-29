@@ -15,24 +15,11 @@ use embedded_hal::digital::{InputPin, OutputPin};
 use embedded_hal::spi::SpiDevice;
 use esp_hal::delay::Delay;
 
-use super::strip::{STRIP_COUNT, StripBuffer};
-
-pub const WIDTH: u16 = 800;
-pub const HEIGHT: u16 = 480;
-
-pub const SPI_FREQ_MHZ: u32 = 20;
-pub const BUSY_TIMEOUT_MS: u64 = 5_000;
+use super::strip::{
+    BUSY_TIMEOUT_MS, HEIGHT, RenderState, STRIP_COUNT, STRIP_ROWS, StripBuffer, WIDTH,
+};
 
 const POWER_OFF_TIME_MS: u32 = 200; // analog shutdown timeout
-
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub enum Rotation {
-    #[default]
-    Deg0,
-    Deg90,
-    Deg180,
-    Deg270,
-}
 
 mod cmd {
     pub const DRIVER_OUTPUT_CONTROL: u8 = 0x01;
@@ -53,22 +40,11 @@ mod cmd {
     pub const SET_RAM_Y_COUNTER: u8 = 0x4F;
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct RenderState {
-    pub px: u16,
-    pub py: u16,
-    pub pw: u16,
-    pub ph: u16,
-    pub left_mask: u8,
-    pub right_mask: u8,
-}
-
 pub struct DisplayDriver<SPI, DC, RST, BUSY> {
     spi: SPI,
     dc: DC,
     rst: RST,
     busy: BUSY,
-    rotation: Rotation,
     power_is_on: bool,
     init_done: bool,
     initial_refresh: bool,
@@ -87,7 +63,6 @@ where
             dc,
             rst,
             busy,
-            rotation: Rotation::Deg270,
             power_is_on: false,
             init_done: false,
             initial_refresh: true,
@@ -133,7 +108,7 @@ where
         let mut y = py;
         while y < py + ph {
             let rows = max_rows.min(py + ph - y);
-            strip.begin_window(self.rotation, px, y, pw, rows);
+            strip.begin_window(px, y, pw, rows);
             draw(strip);
 
             if needs_mask && row_bytes > 0 {
@@ -169,7 +144,7 @@ where
         let mut y = py;
         while y < py + ph {
             let rows = max_rows.min(py + ph - y);
-            strip.begin_window(self.rotation, px, y, pw, rows);
+            strip.begin_window(px, y, pw, rows);
             draw(strip);
 
             if needs_mask && row_bytes > 0 {
@@ -212,7 +187,7 @@ where
         let mut y = py;
         while y < py + ph {
             let rows = max_rows.min(py + ph - y);
-            strip.begin_window(self.rotation, px, y, pw, rows);
+            strip.begin_window(px, y, pw, rows);
             draw(strip);
 
             if needs_mask && row_bytes > 0 {
@@ -255,17 +230,8 @@ where
         self.init_done = true;
     }
 
-    fn transform_region(&self, x: u16, y: u16, w: u16, h: u16) -> (u16, u16, u16, u16) {
-        match self.rotation {
-            Rotation::Deg0 => (x, y, w, h),
-            Rotation::Deg90 => (WIDTH - y - h, x, h, w),
-            Rotation::Deg180 => (WIDTH - x - w, HEIGHT - y - h, w, h),
-            Rotation::Deg270 => (y, HEIGHT - x - w, h, w),
-        }
-    }
-
     fn align_partial_region(&self, x: u16, y: u16, w: u16, h: u16) -> Option<RenderState> {
-        let (tx, ty, tw, th) = self.transform_region(x, y, w, h);
+        let (tx, ty, tw, th) = (y, HEIGHT.saturating_sub(x.saturating_add(w)), h, w);
 
         let px = (tx & !7).min(WIDTH);
         let py = ty.min(HEIGHT);
@@ -506,12 +472,12 @@ where
         delay.delay_millis(1);
 
         for i in 0..STRIP_COUNT {
-            let y = i * crate::drivers::strip::STRIP_ROWS;
-            strip.begin_strip(self.rotation, i);
+            let y = i * STRIP_ROWS;
+            strip.begin_strip(i);
             draw(strip);
 
             for &ram_cmd in &[cmd::WRITE_RAM_RED, cmd::WRITE_RAM_BW] {
-                self.set_partial_ram_area(0, y, WIDTH, crate::drivers::strip::STRIP_ROWS);
+                self.set_partial_ram_area(0, y, WIDTH, STRIP_ROWS);
                 self.send_command(ram_cmd);
                 self.send_data(strip.data());
             }
@@ -580,6 +546,7 @@ where
         .is_ok()
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn partial_refresh_async<F>(
         &mut self,
         strip: &mut StripBuffer,
@@ -685,9 +652,6 @@ where
     BUSY: InputPin,
 {
     fn size(&self) -> Size {
-        match self.rotation {
-            Rotation::Deg0 | Rotation::Deg180 => Size::new(WIDTH as u32, HEIGHT as u32),
-            Rotation::Deg90 | Rotation::Deg270 => Size::new(HEIGHT as u32, WIDTH as u32),
-        }
+        Size::new(HEIGHT as u32, WIDTH as u32)
     }
 }

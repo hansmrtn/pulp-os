@@ -289,7 +289,9 @@ impl PiccoPeripherals {
                 break;
             }
             // Retry a failed read on the next poll; each one can block on I2C.
-            let len = self.read_report(&mut buf)?;
+            let Some(len) = self.read_report(&mut buf) else {
+                break;
+            };
             if let Some(event) = self.tracker.update(&buf[..len], now) {
                 return Some(event);
             }
@@ -397,7 +399,8 @@ impl Board {
             .unwrap()
             .with_sck(p.GPIO48)
             .with_mosi(p.GPIO47);
-        let (rx, rx_desc, tx, tx_desc) = esp_hal::dma_buffers!(4096);
+        // Display SPI is TX-only (no MISO); keep RX DMA minimal to save ~4 KB DRAM.
+        let (rx, rx_desc, tx, tx_desc) = esp_hal::dma_buffers!(4, 4096);
         let epd_bus = epd_spi.with_dma(p.DMA_CH0).with_buffers(
             DmaRxBuf::new(rx_desc, rx).unwrap(),
             DmaTxBuf::new(tx_desc, tx).unwrap(),

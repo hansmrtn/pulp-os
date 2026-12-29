@@ -78,21 +78,24 @@ use std::path::{Path, PathBuf};
 
 // body sizes (px): 0=XSmall 1=Small 2=Medium 3=Large 4=XLarge
 const BODY_PX: [(f32, &str); 5] = [
-    (16.0, "XSMALL"),
-    (19.0, "SMALL"),
-    (23.0, "MEDIUM"),
-    (28.0, "LARGE"),
-    (35.0, "XLARGE"),
+    (19.0, "XSMALL"),
+    (23.0, "SMALL"),
+    (28.0, "MEDIUM"),
+    (35.0, "LARGE"),
+    (43.0, "XLARGE"),
 ];
 
 // Heading sizes scale proportionally
 const HEADING_PX: [(f32, &str); 5] = [
-    (23.0, "XSMALL"),
-    (27.0, "SMALL"),
-    (32.0, "MEDIUM"),
-    (38.0, "LARGE"),
-    (46.0, "XLARGE"),
+    (27.0, "XSMALL"),
+    (32.0, "SMALL"),
+    (38.0, "MEDIUM"),
+    (46.0, "LARGE"),
+    (56.0, "XLARGE"),
 ];
+
+// Compact UI chrome font (status bar, control tiles, button hints)
+const CHROME_PX: f32 = 16.0;
 
 // fontdue coverage threshold; values >= this become black
 const THRESHOLD: u8 = 100;
@@ -353,14 +356,28 @@ fn generate_bitmap_fonts() {
 
     let has_regular = regular.is_some();
     writeln!(out, "pub const HAS_REGULAR: bool = {};", has_regular).unwrap();
+    writeln!(out).unwrap();
 
-    // emit the total number of extended codepoints (used by bitmap.rs)
-    writeln!(
-        out,
-        "pub const EXT_GLYPH_COUNT: usize = {};",
-        ext_codepoints.len()
-    )
-    .unwrap();
+    // Shared sorted extended codepoint table referenced by every BitmapFont.
+    let ext_count = ext_codepoints.len();
+    writeln!(out, "static EXT_CODEPOINTS: [u16; {ext_count}] = [").unwrap();
+    let mut col = 0;
+    for &cp in &ext_codepoints {
+        assert!(cp <= u16::MAX as u32, "extended codepoint exceeds u16");
+        if col == 0 {
+            write!(out, "    ").unwrap();
+        }
+        write!(out, "0x{cp:04X},").unwrap();
+        col += 1;
+        if col >= 10 {
+            writeln!(out).unwrap();
+            col = 0;
+        }
+    }
+    if col > 0 {
+        writeln!(out).unwrap();
+    }
+    writeln!(out, "];").unwrap();
     writeln!(out).unwrap();
 
     // regular
@@ -384,6 +401,7 @@ fn generate_bitmap_fonts() {
             HEADING_PX[3].0,
             HEADING_PX[4].0,
         );
+        emit_font(&mut out, &font, "REGULAR_CHROME", CHROME_PX, &ext_codepoints);
         for (px, suffix) in &BODY_PX {
             emit_font(
                 &mut out,
@@ -403,6 +421,7 @@ fn generate_bitmap_fonts() {
             );
         }
     } else {
+        emit_stub(&mut out, "REGULAR_CHROME");
         for (_px, suffix) in &BODY_PX {
             emit_stub(&mut out, &format!("REGULAR_BODY_{suffix}"));
         }
@@ -639,26 +658,6 @@ fn emit_font(
 
     let ext_count = ext_codepoints.len();
 
-    // emit extended codepoint lookup array
-    writeln!(out, "static {name}_EXT_CP: [u32; {ext_count}] = [").unwrap();
-    let mut col = 0;
-    for &cp in ext_codepoints {
-        if col == 0 {
-            write!(out, "    ").unwrap();
-        }
-        write!(out, "0x{cp:04X},").unwrap();
-        col += 1;
-        if col >= 10 {
-            writeln!(out).unwrap();
-            col = 0;
-        }
-    }
-    if col > 0 {
-        writeln!(out).unwrap();
-    }
-    writeln!(out, "];").unwrap();
-    writeln!(out).unwrap();
-
     // emit extended glyph table + bitmaps
     let ext_labels: Vec<String> = ext_codepoints
         .iter()
@@ -705,7 +704,7 @@ fn emit_font(
     writeln!(out, "pub static {name}: BitmapFont = BitmapFont {{").unwrap();
     writeln!(out, "    glyphs: &{name}_GLYPHS,").unwrap();
     writeln!(out, "    bitmaps: &{name}_BITMAPS,").unwrap();
-    writeln!(out, "    ext_codepoints: &{name}_EXT_CP,").unwrap();
+    writeln!(out, "    ext_codepoints: &EXT_CODEPOINTS,").unwrap();
     writeln!(out, "    ext_glyphs: &{name}_EXT_GLYPHS,").unwrap();
     writeln!(out, "    ext_bitmaps: &{name}_EXT_BITMAPS,").unwrap();
     #[cfg(feature = "picco")]
@@ -737,7 +736,11 @@ fn emit_glyph_table(
             "    BitmapGlyph {{ advance: {:>2}, offset_x: {:>3}, offset_y: {:>4}, width: {:>2}, height: {:>2}, bitmap_offset: {:>5} }}, // {}",
             g.advance, g.offset_x, g.offset_y, g.width, g.height, offset, label
         ).unwrap();
-        offset += g.bits.len() as u16;
+        offset = offset
+            .checked_add(
+                u16::try_from(g.bits.len()).expect("single glyph bitmap exceeds u16 length"),
+            )
+            .expect("font bitmap table offset overflow");
     }
     writeln!(out, "];").unwrap();
     writeln!(out).unwrap();

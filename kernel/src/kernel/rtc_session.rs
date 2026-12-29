@@ -102,7 +102,11 @@ pub fn save(payload: &[u8]) -> Option<u32> {
     unsafe {
         let ptr = core::ptr::addr_of_mut!(RTC_SESSION);
         let prev = core::ptr::read_volatile(ptr);
-        let sequence = prev.sequence.wrapping_add(1);
+        let sequence = if prev.magic == RTC_SESSION_MAGIC || prev.version == RTC_SESSION_VERSION {
+            prev.sequence.wrapping_add(1)
+        } else {
+            1
+        };
 
         let mut session = RtcSession::zeroed();
         session.magic = RTC_SESSION_MAGIC;

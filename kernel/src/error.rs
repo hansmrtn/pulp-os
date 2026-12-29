@@ -60,22 +60,6 @@ impl ErrorKind {
             Self::Other => "error",
         }
     }
-
-    pub const fn is_storage(self) -> bool {
-        matches!(
-            self,
-            Self::NoCard
-                | Self::OpenVolume
-                | Self::OpenDir
-                | Self::OpenFile
-                | Self::ReadFailed
-                | Self::WriteFailed
-                | Self::SeekFailed
-                | Self::DeleteFailed
-                | Self::DirFull
-                | Self::NotFound
-        )
-    }
 }
 
 impl fmt::Display for ErrorKind {
@@ -99,31 +83,8 @@ impl Error {
     }
 
     #[inline]
-    pub const fn from_kind(kind: ErrorKind) -> Self {
-        Self { kind, source: "" }
-    }
-
-    pub const NO_CARD: Self = Self::from_kind(ErrorKind::NoCard);
-    pub const OPEN_VOLUME: Self = Self::from_kind(ErrorKind::OpenVolume);
-    pub const OPEN_DIR: Self = Self::from_kind(ErrorKind::OpenDir);
-    pub const OPEN_FILE: Self = Self::from_kind(ErrorKind::OpenFile);
-    pub const READ_FAILED: Self = Self::from_kind(ErrorKind::ReadFailed);
-    pub const WRITE_FAILED: Self = Self::from_kind(ErrorKind::WriteFailed);
-    pub const SEEK_FAILED: Self = Self::from_kind(ErrorKind::SeekFailed);
-    pub const DELETE_FAILED: Self = Self::from_kind(ErrorKind::DeleteFailed);
-    pub const DIR_FULL: Self = Self::from_kind(ErrorKind::DirFull);
-    pub const NOT_FOUND: Self = Self::from_kind(ErrorKind::NotFound);
-}
-
-impl Error {
-    #[inline]
     pub const fn kind(&self) -> ErrorKind {
         self.kind
-    }
-
-    #[inline]
-    pub const fn source_tag(&self) -> &'static str {
-        self.source
     }
 
     #[inline]
@@ -132,24 +93,6 @@ impl Error {
             kind: self.kind,
             source,
         }
-    }
-
-    #[inline]
-    pub const fn with_kind(self, kind: ErrorKind) -> Self {
-        Self {
-            kind,
-            source: self.source,
-        }
-    }
-
-    #[inline]
-    pub const fn has_source(&self) -> bool {
-        !self.source.is_empty()
-    }
-
-    #[inline]
-    pub const fn is_storage(&self) -> bool {
-        self.kind.is_storage()
     }
 
     #[inline]
@@ -191,30 +134,46 @@ impl Eq for Error {}
 // Map &'static str error strings from smol-epub into typed ErrorKind.
 //
 // smol-epub (and the upload module) return &'static str errors across
-// the crate boundary.  Each known string is matched to an ErrorKind;
+// the crate boundary. Each known string is matched to an ErrorKind;
 // unrecognised strings fall through to ErrorKind::Other silently.
-//
-// IMPORTANT: if smol-epub changes or adds error messages, update this
-// match to keep the mapping correct.  Run `rg 'Err\("' ../smol-epub`
-// to audit the current set.
 impl From<&'static str> for Error {
     #[inline]
     fn from(msg: &'static str) -> Self {
         let kind = match msg {
-            "read failed" | "read local header failed" => ErrorKind::ReadFailed,
-            "write failed" => ErrorKind::WriteFailed,
             "read error" | "read error during upload" => ErrorKind::NetworkIo,
             "no sd card" => ErrorKind::NoCard,
-            "not found" | "OPF not found" | "no filename in upload" => ErrorKind::NotFound,
-            "too small" | "CD truncated" | "cache file too small" => ErrorKind::InvalidData,
-            "CD too large" | "OOM for cached image" => ErrorKind::OutOfMemory,
+            "write failed" => ErrorKind::WriteFailed,
             "bad OPF path" | "bad encoding" | "filename encoding error" => ErrorKind::BadEncoding,
-            "parse failed" | "no title in OPF" => ErrorKind::ParseFailed,
             "boundary too long"
             | "part headers too large"
             | "invalid filename"
             | "upload incomplete"
             | "connection closed during headers" => ErrorKind::Protocol,
+            _ if msg.contains("OOM")
+                || msg.contains("out of memory")
+                || msg.contains("too large for memory")
+                || msg.contains("CD too large") =>
+            {
+                ErrorKind::OutOfMemory
+            }
+            _ if msg.contains("read failed") || msg.contains("read local header failed") => {
+                ErrorKind::ReadFailed
+            }
+            _ if msg.contains("not found")
+                || msg.contains("no .opf")
+                || msg.contains("no filename") =>
+            {
+                ErrorKind::NotFound
+            }
+            _ if msg.contains("too small")
+                || msg.contains("truncated")
+                || msg.contains("invalid")
+                || msg.contains("bad ")
+                || msg.contains("mismatch") =>
+            {
+                ErrorKind::InvalidData
+            }
+            _ if msg.contains("parse failed") || msg.contains("no title") => ErrorKind::ParseFailed,
             _ => ErrorKind::Other,
         };
         Self { kind, source: msg }
@@ -231,63 +190,6 @@ impl From<Error> for &'static str {
             e.source
         }
     }
-}
-
-// ergonomic source tagging on Result<T, Error> and
-// Result<T, &'static str> (smol-epub returns)
-pub trait ResultExt<T> {
-    fn source(self, src: &'static str) -> Result<T>;
-    fn map_kind(self, kind: ErrorKind, src: &'static str) -> Result<T>;
-}
-
-impl<T> ResultExt<T> for Result<T> {
-    #[inline]
-    fn source(self, src: &'static str) -> Result<T> {
-        self.map_err(|e| e.with_source(src))
-    }
-
-    #[inline]
-    fn map_kind(self, kind: ErrorKind, src: &'static str) -> Result<T> {
-        self.map_err(|_| Error::new(kind, src))
-    }
-}
-
-impl<T> ResultExt<T> for core::result::Result<T, &'static str> {
-    #[inline]
-    fn source(self, src: &'static str) -> Result<T> {
-        self.map_err(|msg| Error::from(msg).with_source(src))
-    }
-
-    #[inline]
-    fn map_kind(self, kind: ErrorKind, src: &'static str) -> Result<T> {
-        self.map_err(|_| Error::new(kind, src))
-    }
-}
-
-// create an Error with module_path!() as source
-//   err!(ReadFailed)
-//   err!(OpenFile, "epub_init_zip")
-#[macro_export]
-macro_rules! err {
-    ($kind:ident) => {
-        $crate::error::Error::new($crate::error::ErrorKind::$kind, module_path!())
-    };
-    ($kind:ident, $src:expr) => {
-        $crate::error::Error::new($crate::error::ErrorKind::$kind, $src)
-    };
-}
-
-// map any Result<T, _> into an Error of the given kind
-//   or_err!(mgr.read(file, buf).await, ReadFailed)
-#[macro_export]
-macro_rules! or_err {
-    ($result:expr, $kind:ident) => {
-        ($result)
-            .map_err(|_| $crate::error::Error::new($crate::error::ErrorKind::$kind, module_path!()))
-    };
-    ($result:expr, $kind:ident, $src:expr) => {
-        ($result).map_err(|_| $crate::error::Error::new($crate::error::ErrorKind::$kind, $src))
-    };
 }
 
 pub type Result<T> = core::result::Result<T, Error>;

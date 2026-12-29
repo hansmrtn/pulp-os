@@ -196,12 +196,12 @@ impl ReaderApp {
         {
             let mut image_count = 0;
             let mut has_text = false;
-            for i in 0..self.pg.line_count {
-                if self.pg.lines[i].is_image() {
-                    if self.pg.lines[i].is_image_origin() {
+            for span in &self.pg.lines[..self.pg.line_count] {
+                if span.is_image() {
+                    if span.is_image_origin() {
                         image_count += 1;
                     }
-                } else if self.pg.lines[i].len > 0 {
+                } else if span.len > 0 {
                     has_text = true;
                 }
             }
@@ -479,6 +479,7 @@ impl ReaderApp {
     //
     // returns Continue(()) to keep scanning, or Break(ScanResult) to
     // return from the outer scan immediately.
+    #[allow(clippy::too_many_arguments)]
     fn process_image_marker(
         &mut self,
         k: &mut KernelHandle<'_>,
@@ -849,8 +850,8 @@ pub(super) fn img_cache_str(buf: &[u8; 12]) -> &str {
     core::str::from_utf8(buf).unwrap_or("00000000.BIN")
 }
 
-// decode image directly from EPUB ZIP via streaming 4 KB SD reads;
-// large-image path -- worker can't stream from SD, so main loop does it
+// decode image directly from EPUB ZIP via streaming 4 KB SD reads over a
+// single open FileCursor (avoiding repeated FAT directory/chain walks).
 pub fn decode_image_streaming(
     k: &mut KernelHandle<'_>,
     epub_name: &str,
@@ -858,74 +859,76 @@ pub fn decode_image_streaming(
     max_w: u16,
     max_h: u16,
 ) -> crate::error::Result<DecodedImage> {
-    let mut hdr = [0u8; 30];
-    k.read_chunk(epub_name, entry.local_offset, &mut hdr)?;
-    let skip = ZipIndex::local_header_data_skip(&hdr)
-        .map_err(|_| Error::new(ErrorKind::ParseFailed, "decode_image: local header"))?;
-    let data_offset = entry.local_offset + skip;
+    k.with_file_cursor(epub_name, |cursor| {
+        let mut hdr = [0u8; 30];
+        cursor.read_at(entry.local_offset, &mut hdr)?;
+        let skip = ZipIndex::local_header_data_skip(&hdr)
+            .map_err(|_| Error::new(ErrorKind::ParseFailed, "decode_image: local header"))?;
+        let data_offset = entry.local_offset + skip;
 
-    let read_err = |_: Error| -> &'static str { "read failed" };
-    let format = smol_epub::detect_image_format_sd(
-        |off, buf| k.read_chunk(epub_name, off, buf).map_err(read_err),
-        data_offset,
-        entry.comp_size,
-        entry.method == zip::METHOD_DEFLATE,
-    )
-    .map_err(|msg| Error::from(msg).with_source("image signature"))?;
+        let read_err = |_: Error| -> &'static str { "read failed" };
+        let format = smol_epub::detect_image_format_sd(
+            |off, buf| cursor.read_at(off, buf).map_err(read_err),
+            data_offset,
+            entry.comp_size,
+            entry.method == zip::METHOD_DEFLATE,
+        )
+        .map_err(|msg| Error::from(msg).with_source("image signature"))?;
 
-    let result = if format == ImageFormat::Gif && entry.method == zip::METHOD_STORED {
-        smol_epub::gif::decode_gif_sd(
-            |off, buf| k.read_chunk(epub_name, off, buf).map_err(read_err),
-            data_offset,
-            entry.uncomp_size,
-            max_w,
-            max_h,
-        )
-    } else if format == ImageFormat::Gif {
-        smol_epub::gif::decode_gif_deflate_sd(
-            |off, buf| k.read_chunk(epub_name, off, buf).map_err(read_err),
-            data_offset,
-            entry.comp_size,
-            max_w,
-            max_h,
-        )
-    } else if format == ImageFormat::Jpeg && entry.method == zip::METHOD_STORED {
-        smol_epub::jpeg::decode_jpeg_sd(
-            |off, buf| k.read_chunk(epub_name, off, buf).map_err(read_err),
-            data_offset,
-            entry.uncomp_size,
-            max_w,
-            max_h,
-        )
-    } else if format == ImageFormat::Jpeg {
-        smol_epub::jpeg::decode_jpeg_deflate_sd(
-            |off, buf| k.read_chunk(epub_name, off, buf).map_err(read_err),
-            data_offset,
-            entry.comp_size,
-            entry.uncomp_size,
-            max_w,
-            max_h,
-        )
-    } else if entry.method == zip::METHOD_STORED {
-        smol_epub::png::decode_png_sd(
-            |off, buf| k.read_chunk(epub_name, off, buf).map_err(read_err),
-            data_offset,
-            entry.uncomp_size,
-            max_w,
-            max_h,
-        )
-    } else {
-        smol_epub::png::decode_png_deflate_sd(
-            |off, buf| k.read_chunk(epub_name, off, buf).map_err(read_err),
-            data_offset,
-            entry.comp_size,
-            max_w,
-            max_h,
-        )
-    };
-    result
-        .map(from_smol_image)
-        .map_err(|msg| Error::from(msg).with_source("decode_image_streaming"))
+        let result = if format == ImageFormat::Gif && entry.method == zip::METHOD_STORED {
+            smol_epub::gif::decode_gif_sd(
+                |off, buf| cursor.read_at(off, buf).map_err(read_err),
+                data_offset,
+                entry.uncomp_size,
+                max_w,
+                max_h,
+            )
+        } else if format == ImageFormat::Gif {
+            smol_epub::gif::decode_gif_deflate_sd(
+                |off, buf| cursor.read_at(off, buf).map_err(read_err),
+                data_offset,
+                entry.comp_size,
+                max_w,
+                max_h,
+            )
+        } else if format == ImageFormat::Jpeg && entry.method == zip::METHOD_STORED {
+            smol_epub::jpeg::decode_jpeg_sd(
+                |off, buf| cursor.read_at(off, buf).map_err(read_err),
+                data_offset,
+                entry.uncomp_size,
+                max_w,
+                max_h,
+            )
+        } else if format == ImageFormat::Jpeg {
+            smol_epub::jpeg::decode_jpeg_deflate_sd(
+                |off, buf| cursor.read_at(off, buf).map_err(read_err),
+                data_offset,
+                entry.comp_size,
+                entry.uncomp_size,
+                max_w,
+                max_h,
+            )
+        } else if entry.method == zip::METHOD_STORED {
+            smol_epub::png::decode_png_sd(
+                |off, buf| cursor.read_at(off, buf).map_err(read_err),
+                data_offset,
+                entry.uncomp_size,
+                max_w,
+                max_h,
+            )
+        } else {
+            smol_epub::png::decode_png_deflate_sd(
+                |off, buf| cursor.read_at(off, buf).map_err(read_err),
+                data_offset,
+                entry.comp_size,
+                max_w,
+                max_h,
+            )
+        };
+        result
+            .map(from_smol_image)
+            .map_err(|msg| Error::from(msg).with_source("decode_image_streaming"))
+    })
 }
 
 pub(super) fn load_cached_image(
@@ -1038,53 +1041,41 @@ fn peek_source_dimensions(
         return DEFAULT_IMG_H;
     }
 
-    // read local header to find data offset
-    let data_offset = {
-        let mut hdr = [0u8; 30];
-        if k.read_chunk(epub_name, entry.local_offset, &mut hdr)
-            .is_err()
-        {
-            return DEFAULT_IMG_H;
-        }
-        match ZipIndex::local_header_data_skip(&hdr) {
-            Ok(skip) => entry.local_offset + skip,
-            Err(_) => return DEFAULT_IMG_H,
-        }
-    };
-
-    let mut magic = [0u8; 8];
-    let n = k
-        .read_chunk(epub_name, data_offset, &mut magic)
-        .unwrap_or(0);
-    let format =
-        ImageFormat::from_signature(&magic[..n]).or_else(|| ImageFormat::from_path(full_path));
-
     let read_err = |_: crate::error::Error| -> &'static str { "read failed" };
+    let dims = k
+        .with_file_cursor(epub_name, |cursor| {
+            let mut hdr = [0u8; 30];
+            cursor.read_at(entry.local_offset, &mut hdr)?;
+            let skip = ZipIndex::local_header_data_skip(&hdr)
+                .map_err(|_| Error::new(ErrorKind::ParseFailed, "peek: local header"))?;
+            let data_offset = entry.local_offset + skip;
 
-    let dims = if format == Some(ImageFormat::Gif) {
-        let mut header = [0; 10];
-        k.read_chunk(epub_name, data_offset, &mut header)
-            .map_err(read_err)
-            .and_then(|n| smol_epub::gif::peek_gif_dimensions(&header[..n]))
-    } else if format == Some(ImageFormat::Png) {
-        smol_epub::png::peek_png_dimensions_streaming(
-            |off, buf| k.read_chunk(epub_name, off, buf).map_err(read_err),
-            data_offset,
-            entry.uncomp_size,
-        )
-        .map(|(w, h)| (w as u16, h as u16))
-    } else if format == Some(ImageFormat::Jpeg) {
-        smol_epub::jpeg::peek_jpeg_dimensions_streaming(
-            |off, buf| k.read_chunk(epub_name, off, buf).map_err(read_err),
-            data_offset,
-            entry.uncomp_size,
-        )
-    } else {
-        return DEFAULT_IMG_H;
-    };
+            let mut magic = [0u8; 10];
+            let n = cursor.read_at(data_offset, &mut magic)?;
+            let format = ImageFormat::from_signature(&magic[..n])
+                .or_else(|| ImageFormat::from_path(full_path));
+
+            let res = match format {
+                Some(ImageFormat::Gif) => smol_epub::gif::peek_gif_dimensions(&magic[..n]),
+                Some(ImageFormat::Png) => smol_epub::png::peek_png_dimensions_streaming(
+                    |off, buf| cursor.read_at(off, buf).map_err(read_err),
+                    data_offset,
+                    entry.uncomp_size,
+                )
+                .map(|(w, h)| (w as u16, h as u16)),
+                Some(ImageFormat::Jpeg) => smol_epub::jpeg::peek_jpeg_dimensions_streaming(
+                    |off, buf| cursor.read_at(off, buf).map_err(read_err),
+                    data_offset,
+                    entry.uncomp_size,
+                ),
+                None => Err("unsupported"),
+            };
+            res.map_err(Error::from)
+        })
+        .ok();
 
     match dims {
-        Ok((src_w, src_h)) if src_w > 0 && src_h > 0 => {
+        Some((src_w, src_h)) if src_w > 0 && src_h > 0 => {
             // replicate the decoder's integer downscale logic:
             // scale = max(ceil(src_w/max_w), ceil(src_h/max_h), 1)
             let max_w = text_w as u16;

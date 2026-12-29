@@ -516,6 +516,16 @@ pub(super) fn wrap_proportional(
     let mut bold = false;
     let mut italic = false;
     let mut heading = false;
+    // Active style at the start of the current line (line_start) and at the
+    // most recent word-break opportunity (last_space). Storing line-start
+    // style in LineSpan.flags ensures draw() begins each wrapped line in the
+    // exact style active at byte `span.start`.
+    let mut line_bold = false;
+    let mut line_italic = false;
+    let mut line_heading = false;
+    let mut space_bold = false;
+    let mut space_italic = false;
+    let mut space_heading = false;
     let mut indent: u8 = 0;
     let mut max_w = base_max_w;
     let mut img_idx: usize = 0;
@@ -532,7 +542,7 @@ pub(super) fn wrap_proportional(
                 lines[line_count] = LineSpan {
                     start: ($start) as u16,
                     len: (e - ($start)) as u16,
-                    flags: LineSpan::pack_flags(bold, italic, heading),
+                    flags: LineSpan::pack_flags(line_bold, line_italic, line_heading),
                     indent,
                 };
                 line_count += 1;
@@ -592,6 +602,9 @@ pub(super) fn wrap_proportional(
 
                     i = path_start + path_len;
                     line_start = i;
+                    line_bold = bold;
+                    line_italic = italic;
+                    line_heading = heading;
                     cursor_x = 0;
                     last_space = line_start;
                     cursor_at_space = 0;
@@ -631,6 +644,9 @@ pub(super) fn wrap_proportional(
         if b == b'\n' {
             emit!(line_start, i);
             line_start = i + 1;
+            line_bold = bold;
+            line_italic = italic;
+            line_heading = heading;
             cursor_x = 0;
             last_space = line_start;
             cursor_at_space = 0;
@@ -650,6 +666,9 @@ pub(super) fn wrap_proportional(
             if ch == '\u{00AD}' {
                 last_space = i + seq_len;
                 cursor_at_space = cursor_x;
+                space_bold = bold;
+                space_italic = italic;
+                space_heading = heading;
                 i += seq_len;
                 continue;
             }
@@ -660,9 +679,15 @@ pub(super) fn wrap_proportional(
                 cursor_x += fonts.advance(' ', sty) as u32;
                 last_space = i + seq_len;
                 cursor_at_space = cursor_x;
+                space_bold = bold;
+                space_italic = italic;
+                space_heading = heading;
                 if cursor_x > max_w {
                     emit!(line_start, i);
                     line_start = i + seq_len;
+                    line_bold = bold;
+                    line_italic = italic;
+                    line_heading = heading;
                     cursor_x = 0;
                     last_space = line_start;
                     cursor_at_space = 0;
@@ -682,9 +707,15 @@ pub(super) fn wrap_proportional(
                     emit!(line_start, last_space);
                     cursor_x -= cursor_at_space;
                     line_start = last_space;
+                    line_bold = space_bold;
+                    line_italic = space_italic;
+                    line_heading = space_heading;
                 } else {
                     emit!(line_start, i);
                     line_start = i;
+                    line_bold = bold;
+                    line_italic = italic;
+                    line_heading = heading;
                     cursor_x = adv;
                 }
                 last_space = line_start;
@@ -712,9 +743,15 @@ pub(super) fn wrap_proportional(
             cursor_x += adv;
             last_space = i + 1;
             cursor_at_space = cursor_x;
+            space_bold = bold;
+            space_italic = italic;
+            space_heading = heading;
             if cursor_x > max_w {
                 emit!(line_start, i);
                 line_start = i + 1;
+                line_bold = bold;
+                line_italic = italic;
+                line_heading = heading;
                 cursor_x = 0;
                 last_space = line_start;
                 cursor_at_space = 0;
@@ -757,14 +794,19 @@ pub(super) fn wrap_proportional(
                     emit!(line_start, last_space);
                     cursor_x -= cursor_at_space;
                     line_start = last_space;
+                    line_bold = space_bold;
+                    line_italic = space_italic;
+                    line_heading = space_heading;
                 } else {
                     emit!(line_start, word_start);
                     line_start = word_start;
+                    line_bold = bold;
+                    line_italic = italic;
+                    line_heading = heading;
                     // recompute cursor_x from line_start..i
                     cursor_x = 0;
-                    for k in line_start..i {
-                        let c = buf[k];
-                        if c >= FIRST_CHAR && c <= 0x7E {
+                    for &c in &buf[line_start..i] {
+                        if (FIRST_CHAR..=0x7E).contains(&c) {
                             cursor_x += glyphs[(c - FIRST_CHAR) as usize].advance as u32;
                         }
                     }
@@ -788,7 +830,7 @@ pub(super) fn wrap_proportional(
             lines[line_count] = LineSpan {
                 start: line_start as u16,
                 len: (e - line_start) as u16,
-                flags: LineSpan::pack_flags(bold, italic, heading),
+                flags: LineSpan::pack_flags(line_bold, line_italic, line_heading),
                 indent,
             };
             line_count += 1;
