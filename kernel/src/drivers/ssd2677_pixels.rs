@@ -106,13 +106,12 @@ impl RetainedFrame {
             } else {
                 (old ^ new) | (old_hi ^ hi) | (old_lo ^ lo)
             };
-            // Gray has no old/new code of its own, so any pixel that is or
-            // becomes gray is driven all the way.
-            let drive = if full {
-                0xff
-            } else {
-                changed & (old_hi | old_lo | hi | lo)
-            };
+            // FULL_WAVEFORM already clears same-color pixels (00=W->B, 11=B->W),
+            // so pass true `old` on full refreshes instead of forcing `!new` (which
+            // skipped the phase-0 clear and double-drove already-black pixels).
+            // On partials, only force-drive pixels leaving a mid-gray state; an
+            // already-solid-black pixel becoming gray does not need a second W->B pulse.
+            let drive = if full { 0 } else { changed & (old_hi | old_lo) };
             let from = (old & !drive) | (!new & drive);
             changed_bytes += usize::from(changed != 0);
             shown_hi[i] = old_hi & !changed;
@@ -125,34 +124,6 @@ impl RetainedFrame {
         }
         self.gray_pending |= any_gray != 0;
         changed_bytes
-    }
-
-    // Encode one chunk for the single-pass 4-gray full-screen waveform
-    // (`00`=black, `01`=dark gray, `10`=light gray, `11`=white) and record
-    // the gray planes as already shown so no second pass is needed.
-    #[inline(never)]
-    pub fn pack_full_gray(
-        &mut self,
-        start: usize,
-        new: &[u8],
-        gray: Option<(&[u8], &[u8])>,
-        out: &mut [u8],
-    ) {
-        let range = start..start + new.len();
-        let bw = &mut self.bw[range.clone()];
-        let shown_hi = &mut self.shown_hi[range.clone()];
-        let shown_lo = &mut self.shown_lo[range.clone()];
-        let pending_hi = &mut self.pending_hi[range.clone()];
-        let pending_lo = &mut self.pending_lo[range];
-        pending_hi.fill(0);
-        pending_lo.fill(0);
-        for (i, &new) in new.iter().enumerate() {
-            let (hi, lo) = gray.map_or((0, 0), |(hi, lo)| (hi[i], lo[i]));
-            bw[i] = new;
-            shown_hi[i] = hi;
-            shown_lo[i] = lo;
-            out[i * 2..i * 2 + 2].copy_from_slice(&pack_pixels(new | hi, new | lo));
-        }
     }
 
     // Encode one chunk of the gray pass and record it as shown.
@@ -205,22 +176,6 @@ mod tests {
     }
 
     #[test]
-    fn full_gray_packs_all_four_levels_in_one_pass() {
-        let mut frame = frame();
-        let mut out = [0; 2];
-        // bit 7 = white (new=1), bit 6 = light gray (hi=1), bit 5 = dark gray (lo=1), bit 4 = black
-        frame.begin();
-        frame.pack_full_gray(0, &[0x80], Some((&[0x40], &[0x20])), &mut out);
-        assert_eq!(out, pack_pixels(0xc0, 0xa0));
-        assert!(!frame.gray_pending());
-        // Follow-up partial with identical pixels must see zero changes.
-        frame.begin();
-        let changed = frame.pack(0, &[0x80], Some((&[0x40], &[0x20])), false, &mut out);
-        assert_eq!(changed, 0);
-        assert!(!frame.gray_pending());
-    }
-
-    #[test]
     fn unchanged_gray_is_left_alone_and_removed_gray_is_driven_out() {
         let mut frame = frame();
         let mut out = [0; 2];
@@ -250,22 +205,37 @@ mod tests {
     fn a_skipped_gray_pass_is_repeated_by_the_next_frame() {
         let mut frame = frame();
         let mut out = [0; 2];
-        for _ in 0..2 {
-            frame.begin();
-            frame.pack(0, &[0x7f], Some((&[0x80], &[0])), false, &mut out);
-            assert!(frame.gray_pending());
-            assert_eq!(out, pack_pixels(0xff, 0x7f));
-        }
+        // First pass: white -> black + pending light gray
+        frame.begin();
+        frame.pack(0, &[0x7f], Some((&[0x80], &[0])), false, &mut out);
+        assert!(frame.gray_pending());
+        assert_eq!(out, pack_pixels(0xff, 0x7f));
+        // Gray pass skipped -> next frame repeats gray pass without double-driving black
+        frame.begin();
+        frame.pack(0, &[0x7f], Some((&[0x80], &[0])), false, &mut out);
+        assert!(frame.gray_pending());
+        assert_eq!(out, pack_pixels(0x7f, 0x7f));
     }
 
     #[test]
-    fn full_frame_drives_every_pixel() {
+    fn full_frame_preserves_old_for_phase0_clear_and_avoids_double_black() {
         let mut frame = frame();
         let mut out = [0; 4];
+        // Initial white panel (0xff) -> full refresh sends (old=0xff, new) so
+        // W->W gets code 11 (B->W flash) and W->B gets code 10 (W->B drive).
         frame.begin();
         assert_eq!(frame.pack(8, &[0xf0, 0x0f], None, true, &mut out), 2);
-        assert_eq!(out[..2], pack_pixels(0x0f, 0xf0));
-        assert_eq!(out[2..], pack_pixels(0xf0, 0x0f));
+        assert_eq!(out[..2], pack_pixels(0xff, 0xf0));
+        assert_eq!(out[2..], pack_pixels(0xff, 0x0f));
+
+        // Dark-mode full refresh onto already-black pixels (0x00 -> 0x00 + gray):
+        // must send code 00 (0xDE: white clear then fresh black), NOT code 10 (double black).
+        frame.begin();
+        frame.pack(0, &[0x00], None, false, &mut out[..2]);
+        frame.begin();
+        frame.pack(0, &[0x00], Some((&[0x80], &[0])), true, &mut out[..2]);
+        assert_eq!(out[..2], pack_pixels(0x00, 0x00));
+        assert!(frame.gray_pending());
     }
 
     #[test]

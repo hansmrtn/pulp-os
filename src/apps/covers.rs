@@ -28,7 +28,7 @@ pub const HOME_H: u16 = caps::HOME_COVER_H;
 pub const ROW_W: u16 = 44;
 pub const ROW_H: u16 = 56;
 
-const COVER_FILE: &str = "COVER6.BIN";
+const COVER_FILE: &str = "COVER8.BIN";
 const HEADER_SIZE: usize = 8;
 const FLAG_2BPP: u16 = 0x8000;
 const MAX_CD_SIZE: usize = caps::COVER_MAX_CD;
@@ -64,9 +64,10 @@ fn fit_dimensions(w: u32, h: u32, max_w: u16, max_h: u16) -> (usize, usize) {
     (width as usize, height as usize)
 }
 
-// Sample the darkness [0..=255] of the source region corresponding to output
-// pixel (ox, oy). Uses at least a 2x2 footprint so 1-bit Floyd-Steinberg dither
-// reconstructs smooth local luminance while preserving crisp edges.
+// Anti-aliased tent-filtered darkness [0..=255] of the source region mapped to
+// output pixel (ox, oy). Weighting closer source pixels higher preserves sharp
+// cover typography while smoothly anti-aliasing diagonal edges and reconstructing
+// soft luminance from the 1-bit decoded image.
 fn sample_darkness_1bpp(
     src: &DecodedImage,
     ox: usize,
@@ -76,22 +77,45 @@ fn sample_darkness_1bpp(
 ) -> i32 {
     let sw = src.width as usize;
     let sh = src.height as usize;
-    let x0 = ox * sw / out_w;
-    let x1 = ((ox + 1) * sw / out_w).max(x0 + 2).min(sw);
-    let y0 = oy * sh / out_h;
-    let y1 = ((oy + 1) * sh / out_h).max(y0 + 2).min(sh);
+    // Exact center in Q4 source pixels, plus footprint half-radius (at least 1.5 px).
+    let cx = ((ox * 2 + 1) * sw * 8) / out_w;
+    let cy = ((oy * 2 + 1) * sh * 8) / out_h;
+    let rx = ((sw * 16) / out_w).max(24);
+    let ry = ((sh * 16) / out_h).max(24);
+
+    let x0 = cx.saturating_sub(rx) >> 4;
+    let x1 = ((cx + rx + 15) >> 4).min(sw);
+    let y0 = cy.saturating_sub(ry) >> 4;
+    let y1 = ((cy + ry + 15) >> 4).min(sh);
+
     let mut sum = 0u32;
-    let mut count = 0u32;
+    let mut wsum = 0u32;
     for sy in y0..y1 {
+        let dy = ((sy << 4) + 8).abs_diff(cy);
+        let wy = (ry + 16).saturating_sub(dy) as u32;
+        if wy == 0 {
+            continue;
+        }
         let row = sy * src.stride;
         for sx in x0..x1 {
-            if src.data[row + (sx >> 3)] & (0x80 >> (sx & 7)) != 0 {
-                sum += 255;
+            let dx = ((sx << 4) + 8).abs_diff(cx);
+            let wx = (rx + 16).saturating_sub(dx) as u32;
+            if wx == 0 {
+                continue;
             }
-            count += 1;
+            let w = (wx * wy) >> 4;
+            if src.data[row + (sx >> 3)] & (0x80 >> (sx & 7)) != 0 {
+                sum += 255 * w;
+            }
+            wsum += w;
         }
     }
-    if count == 0 { 0 } else { (sum / count) as i32 }
+    if wsum == 0 {
+        return 0;
+    }
+    let raw = (sum / wsum) as i32;
+    // Subtle shadow-detail lift so dark covers stay clear without washing out blacks.
+    (raw - ((raw * (255 - raw)) >> 10)).clamp(0, 255)
 }
 
 fn sample_darkness_cover(
@@ -113,9 +137,10 @@ fn sample_darkness_cover(
         let row = sy * src.stride;
         for sx in x0..x1 {
             if src.is_2bpp {
+                const PHYS: [u32; 4] = [0, 145, 205, 255];
                 let shift = 6 - ((sx & 3) * 2);
-                let lvl = ((src.data[row + (sx >> 2)] >> shift) & 3) as u32;
-                sum += lvl * 85;
+                let lvl = ((src.data[row + (sx >> 2)] >> shift) & 3) as usize;
+                sum += PHYS[lvl];
             } else if src.data[row + (sx >> 3)] & (0x80 >> (sx & 7)) != 0 {
                 sum += 255;
             }
@@ -156,27 +181,45 @@ fn build_cover_from_sample(
     for y in 0..height {
         next_err.fill(0);
         let row = y * stride;
-        for x in 0..width {
+        // Serpentine scan eliminates directional Floyd-Steinberg streaks on soft gradients.
+        let rtl = (y & 1) == 1;
+        for step in 0..width {
+            let x = if rtl { width - 1 - step } else { step };
             let val = (sample(x, y) + cur_err[x + 1] as i32).clamp(0, 255);
             let (level, quant) = if use_2bpp {
-                // 4 native e-ink levels: 0 (white), 85 (light gray), 170 (dark gray), 255 (black)
-                let lvl = ((val + 42) / 85).clamp(0, 3);
-                (lvl, lvl * 85)
+                // Calibrated to SSD2677 GRAY_WAVEFORM physical darkness:
+                // 0=white (0), 1=light gray (4 white frames, ~145),
+                // 2=dark gray (3 white frames, ~205), 3=black (255).
+                if val < 72 {
+                    (0, 0)
+                } else if val < 175 {
+                    (1, 145)
+                } else if val < 230 {
+                    (2, 205)
+                } else {
+                    (3, 255)
+                }
             } else if val >= 128 {
                 (1, 255)
             } else {
                 (0, 0)
             };
-            // Gentle error diffusion (half-strength on 4-gray keeps flat tones clean and speckle-free).
             let err = if use_2bpp {
-                (val - quant) / 2
+                (val - quant) * 7 / 8
             } else {
                 val - quant
             };
-            cur_err[x + 2] = cur_err[x + 2].saturating_add((err * 7 / 16) as i16);
-            next_err[x] = next_err[x].saturating_add((err * 3 / 16) as i16);
-            next_err[x + 1] = next_err[x + 1].saturating_add((err * 5 / 16) as i16);
-            next_err[x + 2] = next_err[x + 2].saturating_add((err / 16) as i16);
+            if rtl {
+                cur_err[x] = cur_err[x].saturating_add((err * 7 / 16) as i16);
+                next_err[x + 2] = next_err[x + 2].saturating_add((err * 3 / 16) as i16);
+                next_err[x + 1] = next_err[x + 1].saturating_add((err * 5 / 16) as i16);
+                next_err[x] = next_err[x].saturating_add((err / 16) as i16);
+            } else {
+                cur_err[x + 2] = cur_err[x + 2].saturating_add((err * 7 / 16) as i16);
+                next_err[x] = next_err[x].saturating_add((err * 3 / 16) as i16);
+                next_err[x + 1] = next_err[x + 1].saturating_add((err * 5 / 16) as i16);
+                next_err[x + 2] = next_err[x + 2].saturating_add((err / 16) as i16);
+            }
 
             if use_2bpp {
                 if level != 0 {

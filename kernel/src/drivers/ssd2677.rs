@@ -53,46 +53,6 @@ const fn build_waveform(header5: u8, levels: [[u8; 2]; 6], phases: [u8; 8]) -> [
     lut
 }
 
-// Single-pass 4-gray full-screen waveform (BOOX build 2922 slot 4, FreeInk Ssd2677Luts.h).
-// Wire codes: 00 = black, 01 = dark gray, 10 = light gray, 11 = white.
-const fn build_image_waveform() -> [u8; 535] {
-    let levels0: [[u8; 2]; 6] = [
-        [0x7f, 0xff],
-        [0xdc, 0xde],
-        [0xdc, 0xfc],
-        [0xdc, 0xfc],
-        [0xfc, 0xde],
-        [0xff, 0xff],
-    ];
-    let phases0: [u8; 8] = [0xbe, 0xbe, 0xbe, 0xef, 0xbd, 0xbd, 0x7f, 0xef];
-    let levels1: [[u8; 2]; 6] = [
-        [0x7f, 0xff],
-        [0xfb, 0xfe],
-        [0xf7, 0xff],
-        [0xf7, 0xf7],
-        [0xd5, 0xf7],
-        [0xff, 0xff],
-    ];
-    let phases1: [u8; 8] = [0x2f, 0xef, 0xef, 0xef, 0xff, 0x7f, 0xff, 0xef];
-    let mut lut = build_waveform(0x2c, levels0, phases0);
-    let mut table = 0;
-    while table < 6 {
-        let offset = 7 + table * 88 + 11;
-        lut[offset] = 0xef;
-        lut[offset + 1] = levels1[table][0];
-        lut[offset + 2] = levels1[table][1];
-        let mut i = 0;
-        while i < 8 {
-            lut[offset + 3 + i] = phases1[i];
-            i += 1;
-        }
-        table += 1;
-    }
-    lut
-}
-
-static IMAGE_WAVEFORM: [u8; 535] = build_image_waveform();
-
 static FULL_WAVEFORM: [u8; 535] = build_waveform(
     0x10,
     [
@@ -110,7 +70,10 @@ static FAST_WAVEFORM: [u8; 535] = build_waveform(
     0x10,
     [
         [0x7f, 0xff],
-        [0xff, 0xbf],
+        // Keep unchanged 00 (B->B / existing gray) at 0V instead of stock 0xbf
+        // 1-frame black top-up, which incrementally darkened 4-gray covers on
+        // every partial scroll or status update.
+        [0xff, 0xff],
         [0xd5, 0xd5],
         [0xba, 0xba],
         [0xf7, 0xff],
@@ -335,36 +298,6 @@ where
         self.initial
     }
 
-    fn write_full_gray_frame<F: Fn(&mut StripBuffer)>(
-        &mut self,
-        strip: &mut StripBuffer,
-        draw: &F,
-    ) -> bool {
-        if !self.command(0x10, &[]) {
-            return false;
-        }
-        self.frame.begin();
-        let mut packed = [0u8; CHUNK * 2];
-        for i in 0..STRIP_COUNT {
-            strip.begin_strip(Rotation::Deg270, i);
-            draw(strip);
-            let offset = i as usize * strip.data().len();
-            for (n, chunk) in strip.data().chunks(CHUNK).enumerate() {
-                let at = n * CHUNK;
-                let gray = strip.has_gray().then(|| {
-                    let range = at..at + chunk.len();
-                    (&strip.gray_hi()[range.clone()], &strip.gray_lo()[range])
-                });
-                let out = &mut packed[..chunk.len() * 2];
-                self.frame.pack_full_gray(offset + at, chunk, gray, out);
-                if self.spi.write(out).is_err() {
-                    return self.fail("frame transfer");
-                }
-            }
-        }
-        true
-    }
-
     pub fn start_full_update<F: Fn(&mut StripBuffer)>(
         &mut self,
         strip: &mut StripBuffer,
@@ -372,7 +305,7 @@ where
         draw: &F,
     ) -> bool {
         self.keep_power = false;
-        self.write_full_gray_frame(strip, draw) && self.start_update(&IMAGE_WAVEFORM)
+        self.write_frame(strip, draw, true).is_some() && self.start_update(&FULL_WAVEFORM)
     }
 
     pub fn finish_full_update(&mut self) {
@@ -395,12 +328,9 @@ where
             return None;
         }
         let changed = self.write_frame(strip, draw, false)?;
-        let fast_ui = use_fast_feedback(w as u32 * h as u32, changed, self.frame.gray_pending());
-        // Keep rails warm for RAILS_IDLE_MS (1.5s) across consecutive partials so
-        // rapid page turns and taps skip ~95 ms of rail power-down/power-up overhead.
-        // Scheduler drops rails automatically on idle timeout and before deep sleep.
-        self.keep_power = true;
-        let waveform = if fast_ui {
+        self.keep_power =
+            use_fast_feedback(w as u32 * h as u32, changed, self.frame.gray_pending());
+        let waveform = if self.keep_power {
             &MODE3_WAVEFORM
         } else {
             &FAST_WAVEFORM
