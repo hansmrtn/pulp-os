@@ -913,13 +913,13 @@ impl ReaderApp {
             if !rect.intersects(strip.logical_window()) {
                 continue;
             }
-            let highlighted =
-                self.toc_pressed == Some(i) || (self.toc_focused && index == self.epub.toc_selected);
-            let fg = touch_ui::press_highlight(strip, rect, highlighted);
-            if entry.spine_idx != 0xFFFF && entry.spine_idx == self.epub.chapter {
+            let fg = touch_ui::press_highlight(strip, rect, self.toc_pressed == Some(i));
+            if self.toc_focused && index == self.epub.toc_selected {
+                touch_ui::focus_marker(strip, rect, fg);
+            } else if entry.spine_idx != 0xFFFF && entry.spine_idx == self.epub.chapter {
                 touch_ui::text_fg(
                     strip,
-                    Region::new(20, rect.y, 16, rect.h),
+                    Region::new(16, rect.y, 16, rect.h),
                     "*",
                     font,
                     Alignment::Center,

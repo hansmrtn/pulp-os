@@ -874,11 +874,12 @@ impl HomeApp {
                 continue;
             }
             let is_cover_hero = self.has_recent() && i == 0 && self.recent_cover.is_some();
+            let pressed = self.pressed == Some(i);
             let focused = self.focused && i == self.selected;
             let fg = if is_cover_hero {
                 embedded_graphics::pixelcolor::BinaryColor::On
             } else {
-                touch_ui::press_highlight(strip, rect, self.pressed == Some(i) || focused)
+                touch_ui::press_highlight(strip, rect, pressed)
             };
             let mut label_buf = crate::ui::StackFmt::<32>::new();
             let _ = write!(label_buf, "{}", self.item_label(i));
@@ -896,18 +897,28 @@ impl HomeApp {
                 if let Some(cover) = &self.recent_cover {
                     let cover_rect = self.hero_cover_rect(cover);
                     crate::apps::covers::draw_thumb(strip, cover_rect, cover, false);
+                    if pressed {
+                        use embedded_graphics::{
+                            pixelcolor::BinaryColor, prelude::*, primitives::PrimitiveStyle,
+                        };
+                        let _ = cover_rect
+                            .to_rect()
+                            .into_styled(PrimitiveStyle::with_stroke(BinaryColor::On, 2))
+                            .draw(strip);
+                    }
                     let title_y = cover_rect.y + cover_rect.h + 12;
-                    let title_bar = Region::new(rect.x + 24, title_y.saturating_sub(2), rect.w - 48, 28);
-                    let title_fg =
-                        touch_ui::press_highlight(strip, title_bar, focused || self.pressed == Some(i));
+                    let title_rect = Region::new(rect.x + 28, title_y, rect.w - 56, 24);
                     touch_ui::text_fg(
                         strip,
-                        Region::new(title_bar.x + 8, title_y, title_bar.w - 16, 24),
+                        title_rect,
                         title,
                         fonts::chrome_font(),
                         Alignment::Center,
-                        title_fg,
+                        fg,
                     );
+                    if focused {
+                        touch_ui::focus_flank(strip, title_rect, title, fonts::chrome_font(), fg);
+                    }
                 } else if self.needs_load_cover {
                     let pill_w = 200u16;
                     let pill_h = 44u16;
@@ -918,25 +929,39 @@ impl HomeApp {
                         pill_h,
                     );
                     touch_ui::loading_box(strip, pill, "loading cover...", 0);
+                    let title_rect = Region::new(rect.x + 28, pill.y + pill.h + 12, rect.w - 56, 24);
                     touch_ui::text_fg(
                         strip,
-                        Region::new(rect.x + 8, pill.y + pill.h + 12, rect.w - 16, 24),
+                        title_rect,
                         title,
                         fonts::chrome_font(),
                         Alignment::Center,
                         fg,
                     );
+                    if focused {
+                        touch_ui::focus_flank(strip, title_rect, title, fonts::chrome_font(), fg);
+                    }
                 } else {
                     let block_h = body_h + 28;
                     let top = rect.y + rect.h.saturating_sub(block_h) / 2;
+                    let label_rect = Region::new(rect.x + 28, top, rect.w - 56, body_h);
                     touch_ui::text_fg(
                         strip,
-                        Region::new(rect.x, top, rect.w, body_h),
+                        label_rect,
                         label_buf.as_str(),
                         self.ui_fonts.body,
                         Alignment::Center,
                         fg,
                     );
+                    if focused {
+                        touch_ui::focus_flank(
+                            strip,
+                            label_rect,
+                            label_buf.as_str(),
+                            self.ui_fonts.body,
+                            fg,
+                        );
+                    }
                     touch_ui::text_fg(
                         strip,
                         Region::new(rect.x + 8, top + body_h + 4, rect.w - 16, 24),
@@ -947,14 +972,24 @@ impl HomeApp {
                     );
                 }
             } else {
+                let label_rect = Region::new(rect.x + 28, rect.y, rect.w - 56, rect.h);
                 touch_ui::text_fg(
                     strip,
-                    rect,
+                    label_rect,
                     label_buf.as_str(),
                     self.ui_fonts.body,
                     Alignment::Center,
                     fg,
                 );
+                if focused {
+                    touch_ui::focus_flank(
+                        strip,
+                        label_rect,
+                        label_buf.as_str(),
+                        self.ui_fonts.body,
+                        fg,
+                    );
+                }
             }
         }
     }
@@ -996,8 +1031,10 @@ impl HomeApp {
             if !rect.intersects(strip.logical_window()) {
                 continue;
             }
-            let highlighted = self.pressed == Some(i) || (self.focused && idx == self.bm_selected);
-            let fg = touch_ui::press_highlight(strip, rect, highlighted);
+            let fg = touch_ui::press_highlight(strip, rect, self.pressed == Some(i));
+            if self.focused && idx == self.bm_selected {
+                touch_ui::focus_marker(strip, rect, fg);
+            }
             let top = rect.y + rect.h.saturating_sub(body_h + 22) / 2;
             let title_w = if mark.is_epub { 340 } else { 420 };
             touch_ui::text_fg(

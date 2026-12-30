@@ -29,7 +29,7 @@ pub fn fill(strip: &mut StripBuffer, rect: Region) {
     }
 }
 
-// Invert a pressed or focused row and return the color its content must use.
+// Invert a pressed row and return the color its content must use.
 pub fn press_highlight(strip: &mut StripBuffer, rect: Region, pressed: bool) -> BinaryColor {
     if pressed {
         fill(strip, rect);
@@ -37,6 +37,66 @@ pub fn press_highlight(strip: &mut StripBuffer, rect: Region, pressed: bool) -> 
     } else {
         BinaryColor::On
     }
+}
+
+// Solid right-pointing pointer (▸) in the left margin of a focused list row.
+pub fn focus_marker(strip: &mut StripBuffer, rect: Region, fg: BinaryColor) {
+    use embedded_graphics::primitives::Triangle;
+    let cy = rect.y as i32 + (rect.h as i32) / 2;
+    let bounds = Region::new(14, (cy - 7).max(0) as u16, 11, 15);
+    if !bounds.intersects(strip.logical_window()) {
+        return;
+    }
+    let _ = Triangle::new(
+        Point::new(14, cy - 7),
+        Point::new(14, cy + 7),
+        Point::new(24, cy),
+    )
+    .into_styled(PrimitiveStyle::with_fill(fg))
+    .draw(strip);
+}
+
+// Solid flanking pointers (▸ label ◂) outside a centered label region.
+pub fn focus_flank(
+    strip: &mut StripBuffer,
+    text_rect: Region,
+    label: &str,
+    font: &BitmapFont,
+    fg: BinaryColor,
+) {
+    use embedded_graphics::primitives::Triangle;
+    let cy = text_rect.y as i32 + (text_rect.h as i32) / 2;
+    let tri_w = 8i32;
+    let tri_h = 6i32;
+    let gap = 12i32;
+    let text_w = font.measure_str(label).min(text_rect.w) as i32;
+    let cx = text_rect.x as i32 + (text_rect.w as i32) / 2;
+    let left_tip = (cx - text_w / 2 - gap).max(tri_w + 4);
+    let right_tip = (cx + text_w / 2 + gap).min(480 - tri_w - 4);
+    let bounds = Region::new(
+        (left_tip - tri_w).max(0) as u16,
+        (cy - tri_h).max(0) as u16,
+        (right_tip + tri_w - (left_tip - tri_w) + 1).max(0) as u16,
+        (tri_h * 2 + 1) as u16,
+    );
+    if !bounds.intersects(strip.logical_window()) {
+        return;
+    }
+    let style = PrimitiveStyle::with_fill(fg);
+    let _ = Triangle::new(
+        Point::new(left_tip - tri_w, cy - tri_h),
+        Point::new(left_tip - tri_w, cy + tri_h),
+        Point::new(left_tip, cy),
+    )
+    .into_styled(style)
+    .draw(strip);
+    let _ = Triangle::new(
+        Point::new(right_tip + tri_w, cy - tri_h),
+        Point::new(right_tip + tri_w, cy + tri_h),
+        Point::new(right_tip, cy),
+    )
+    .into_styled(style)
+    .draw(strip);
 }
 
 pub fn button(

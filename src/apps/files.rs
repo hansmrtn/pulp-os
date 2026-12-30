@@ -775,16 +775,19 @@ impl FilesApp {
                 if !rect.intersects(strip.logical_window()) {
                     continue;
                 }
-                let highlighted = self.pressed == Some(i) || (self.focused && i == self.selected);
-                let fg = touch_ui::press_highlight(strip, rect, highlighted);
+                let pressed = self.pressed == Some(i);
+                let fg = touch_ui::press_highlight(strip, rect, pressed);
+                if self.focused && i == self.selected {
+                    touch_ui::focus_marker(strip, rect, fg);
+                }
                 let slot = Region::new(
-                    28,
+                    34,
                     rect.y + 4,
                     crate::apps::covers::ROW_W,
                     rect.h.saturating_sub(8),
                 );
                 if let Some(cover) = &self.covers[i] {
-                    crate::apps::covers::draw_thumb(strip, slot, cover, highlighted);
+                    crate::apps::covers::draw_thumb(strip, slot, cover, pressed);
                 } else if i >= self.cover_scan_idx
                     && crate::apps::covers::is_epub(entry.name_str())
                 {
@@ -794,7 +797,7 @@ impl FilesApp {
                         slot.w.saturating_sub(4),
                         48.min(slot.h),
                     );
-                    if highlighted {
+                    if pressed {
                         touch_ui::clear(strip, box_rect);
                     }
                     let _ = box_rect
